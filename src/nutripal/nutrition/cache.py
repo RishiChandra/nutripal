@@ -1,0 +1,54 @@
+"""On-disk resolution cache keyed on ``(db_query, state)``.
+
+Food queries repeat heavily across meals and users, so caching the DB resolution makes almost
+every lookup after the first free. Values are the JSON-serialized ``ResolvedFood``.
+"""
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from .types import ResolvedFood
+
+_KEY_SEP = "\x1f"  # ASCII unit separator - cannot collide with spaces in queries/states
+_MEMORY = ":memory:"
+
+
+class ResolutionCache:
+    """SQLite-backed ``Cache``. Usable as a context manager; call :meth:`close` otherwise."""
+
+    def __init__(self, path: Path | str = _MEMORY) -> None:
+        self._path = str(path)
+        if self._path != _MEMORY:
+            Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self._path)
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS resolutions (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        self._conn.commit()
+
+    @staticmethod
+    def _key(db_query: str, state: str | None) -> str:
+        return f"{db_query}{_KEY_SEP}{state or ''}"
+
+    def get(self, db_query: str, state: str | None) -> ResolvedFood | None:
+        row = self._conn.execute(
+            "SELECT value FROM resolutions WHERE key = ?", (self._key(db_query, state),)
+        ).fetchone()
+        return ResolvedFood.model_validate_json(row[0]) if row else None
+
+    def set(self, db_query: str, state: str | None, resolved: ResolvedFood) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO resolutions (key, value) VALUES (?, ?)",
+            (self._key(db_query, state), resolved.model_dump_json()),
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> ResolutionCache:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
