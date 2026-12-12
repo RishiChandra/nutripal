@@ -18,8 +18,12 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     # --- credentials ---
-    usda_fdc_api_key: str | None = Field(default=None, description="USDA FoodData Central key (free).")
-    anthropic_api_key: str | None = Field(default=None, description="Also read natively by the Anthropic SDK.")
+    usda_fdc_api_key: str | None = Field(
+        default=None, description="USDA FoodData Central key (free)."
+    )
+    anthropic_api_key: str | None = Field(
+        default=None, description="Also read natively by the Anthropic SDK."
+    )
 
     # --- models (each pass independently configurable) ---
     default_model: str = Field(

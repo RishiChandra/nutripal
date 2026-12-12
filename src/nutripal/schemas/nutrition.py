@@ -14,7 +14,9 @@ Macros = dict[str, float]
 class DbMatch(BaseModel):
     fdc_id: str | int | None = None
     description: str
-    match_confidence: float = Field(ge=0, le=1, description="How well db_query matched the DB entry.")
+    match_confidence: float = Field(
+        ge=0, le=1, description="How well db_query matched the DB entry."
+    )
 
 
 class ScaledItem(BaseModel):
@@ -37,7 +39,9 @@ class ScaledItem(BaseModel):
     kcal_low: float
     kcal_high: float
     kcal_swing: float = Field(description="kcal_high - kcal_low; this item's calorie uncertainty.")
-    kcal_share: float | None = Field(default=None, description="Display-only share of total calories.")
+    kcal_share: float | None = Field(
+        default=None, description="Display-only share of total calories."
+    )
     recognition_confidence: float = Field(ge=0, le=1)
     match_confidence: float | None = Field(default=None, ge=0, le=1)
     source: str = Field(default="photo", description="'photo' or 'notes' - item origin.")
