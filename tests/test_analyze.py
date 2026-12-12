@@ -58,6 +58,7 @@ class _Messages:
 class FakeClient:
     def __init__(self, *responses):
         self.messages = _Messages(responses)
+        self.beta = SimpleNamespace(messages=self.messages)  # fallback-enabled models use beta
 
 
 class FakeDB:
