@@ -1,0 +1,111 @@
+"""Tests for the DB match score, using real FoodData Central descriptions. No network."""
+from __future__ import annotations
+
+from nutripal.nutrition.matching import match_score, relevance
+
+
+def best(query: str, descriptions: list[str], prep: str | None = None) -> str:
+    """The description ranked first; ties keep list order, as the client keeps FDC's order."""
+    scored = [(relevance(query, d, prep=prep), -i, d) for i, d in enumerate(descriptions)]
+    return max(scored)[2]
+
+
+def test_exact_match_ignores_plurals_case_and_word_order():
+    assert match_score("fortune cookie", "Cookies, fortune", prep="baked") == 1.0
+    assert match_score("olive oil", "Olive oil") == 1.0
+
+
+def test_olive_oil_beats_blends_and_mixtures():
+    # FDC's live order for "olive oil" put the corn/peanut blend above the real thing.
+    candidates = [
+        "Oil, corn, peanut, and olive",
+        "Mayonnaise, reduced fat, with olive oil",
+        "Oil, olive, salad or cooking",
+    ]
+    assert best("olive oil", candidates) == "Oil, olive, salad or cooking"
+    assert match_score("olive oil", "Oil, corn, peanut, and olive") < 0.7
+
+
+def test_wrong_foods_score_low():
+    # The first hits the old resolver returned for these two queries.
+    assert match_score(
+        "gingerbread cookie iced", "Cookie, chocolate, with icing or coating", prep="baked, iced"
+    ) < 0.3
+    assert match_score(
+        "gingerbread man cookie", "HUNGRY MAN, Salisbury Steak With Gravy, frozen, unprepared"
+    ) < 0.2
+
+
+def test_usda_qualifiers_and_boilerplate_cost_little():
+    description = (
+        "Chicken, broiler or fryers, breast, skinless, boneless, meat only, cooked, grilled"
+    )
+    assert match_score(
+        "chicken breast grilled skinless", description, prep="grilled, skinless"
+    ) >= 0.9
+
+
+def test_raw_entry_for_cooked_food_is_penalized():
+    raw = "Rice, white, long-grain, regular, raw, enriched"
+    cooked = "Rice, white, cooked, NS as to fat"
+    assert best("white rice", [raw, cooked], prep="steamed") == cooked
+    assert match_score("white rice", raw, prep="steamed") < 0.6
+
+
+def test_unrequested_frying_is_penalized():
+    fried = "Fried broccoli"
+    boiled = "Broccoli, cooked, boiled, drained, without salt"
+    assert best("broccoli", [fried, boiled], prep="steamed") == boiled
+    assert best("broccoli", [fried, "Broccoli, raw"]) == "Broccoli, raw"
+
+
+def test_absent_things_do_not_count_as_extras():
+    assert match_score("butter", "Butter, without salt") == 1.0
+    assert match_score("white rice cooked", "Rice, white, cooked, NS as to fat") == 1.0
+
+
+def test_common_names_count_as_the_food():
+    pasta = relevance(
+        "spaghetti",
+        "Pasta, cooked, enriched, without added salt",
+        prep="boiled",
+        common_names="macaroni product, spaghetti, elbow macaroni, penne",
+    )
+    assert pasta >= 0.9
+    assert pasta > relevance("spaghetti", "Spaghetti sauce", prep="boiled")
+
+
+def test_synonyms_must_be_named_in_full():
+    # "pizza sauce" is listed under "Spaghetti sauce"; a pizza query must not match it.
+    assert relevance(
+        "pizza slice", "Spaghetti sauce", additional_descriptions="spaghetti sauce, NFS;pizza sauce"
+    ) == 0.0
+
+
+def test_additional_descriptions_count_half():
+    plain = relevance("gingerbread man cookie", "Cookie, molasses")
+    described = relevance(
+        "gingerbread man cookie",
+        "Cookie, molasses",
+        additional_descriptions="gingerbread man;hermits;Little Debbie Ginger Cookies",
+    )
+    assert plain < described < 0.7
+
+
+def test_unrequested_brands_are_penalized():
+    candidates = ["APPLEBEE'S, french fries", "Potato, french fries, NFS"]
+    assert best("french fries", candidates, prep="fried") == "Potato, french fries, NFS"
+    assert match_score("mcdonalds french fries", "McDONALD'S, french fries") == 1.0
+    assert match_score("butter", "Butter, USDA's commodity") > 0.9  # USDA is not a brand
+
+
+def test_shape_words_are_ignored():
+    salmon = "Fish, salmon, baked or broiled"
+    assert best("salmon fillet", ["Vegetarian fillets", salmon], prep="baked") == salmon
+    assert match_score("salmon fillet", salmon, prep="baked") == 1.0
+    assert match_score("half and half", "Cream, half and half") > 0.5  # not all shape words
+
+
+def test_no_overlap_or_empty_query_scores_zero():
+    assert match_score("olive oil", "Granola bar") == 0.0
+    assert match_score("", "Olive oil") == 0.0
