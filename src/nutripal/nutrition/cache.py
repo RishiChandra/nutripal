@@ -2,6 +2,9 @@
 
 Food queries repeat heavily across meals and users, so caching the DB resolution makes almost
 every lookup after the first free. Values are the JSON-serialized ``ResolvedFood``.
+
+The file carries ``CACHE_VERSION`` (SQLite's ``user_version``). Opening a file written under
+another version drops its entries, so matches made by older resolution logic are not served.
 """
 from __future__ import annotations
 
@@ -10,6 +13,9 @@ from pathlib import Path
 
 from .types import ResolvedFood
 
+# Bump whenever resolution results change (candidate ranking, scoring, nutrient extraction).
+# Files from before versioning read as 0, SQLite's default.
+CACHE_VERSION = 1
 _KEY_SEP = "\x1f"  # ASCII unit separator - cannot collide with spaces in queries/states
 _MEMORY = ":memory:"
 
@@ -22,6 +28,10 @@ class ResolutionCache:
         if self._path != _MEMORY:
             Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self._path)
+        (version,) = self._conn.execute("PRAGMA user_version").fetchone()
+        if version != CACHE_VERSION:
+            self._conn.execute("DROP TABLE IF EXISTS resolutions")
+            self._conn.execute(f"PRAGMA user_version = {int(CACHE_VERSION)}")
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS resolutions (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
