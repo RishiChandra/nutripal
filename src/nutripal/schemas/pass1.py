@@ -12,12 +12,16 @@ class Portion(BaseModel):
     grams: float = Field(ge=0, description="Best-estimate edible portion, grams.")
     grams_low: float = Field(ge=0, description="Low end of the visual uncertainty range.")
     grams_high: float = Field(ge=0, description="High end of the visual uncertainty range.")
-    description: str | None = Field(default=None, description="Human anchor, e.g. 'one palm-sized piece'.")
+    description: str | None = Field(
+        default=None, description="Human anchor, e.g. 'one palm-sized piece'."
+    )
 
     @model_validator(mode="after")
-    def _range_ordered(self) -> "Portion":
+    def _range_ordered(self) -> Portion:
         if self.grams_low > self.grams_high:
-            raise ValueError(f"grams_low ({self.grams_low}) must be <= grams_high ({self.grams_high})")
+            raise ValueError(
+                f"grams_low ({self.grams_low}) must be <= grams_high ({self.grams_high})"
+            )
         return self
 
 
@@ -36,7 +40,9 @@ class Pass1Item(BaseModel):
 class Scene(BaseModel):
     reference_objects: list[str] = Field(default_factory=list)
     plate_diameter_cm_est: float | None = None
-    occlusion: str | None = Field(default=None, description="Free text, e.g. none|light|moderate|heavy.")
+    occlusion: str | None = Field(
+        default=None, description="Free text, e.g. none|light|moderate|heavy."
+    )
     photo_count: int = Field(default=1, ge=0)
     single_angle: bool = True
 

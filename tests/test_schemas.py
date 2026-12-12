@@ -47,7 +47,12 @@ PASS2_EXAMPLE = {
             "id": "item_1",
             "name": "grilled chicken breast",
             "db_query": "chicken breast grilled skinless",
-            "portion": {"grams": 170, "grams_low": 150, "grams_high": 190, "description": "~6 oz, user-stated"},
+            "portion": {
+                "grams": 170,
+                "grams_low": 150,
+                "grams_high": 190,
+                "description": "~6 oz, user-stated",
+            },
             "recognition_confidence": 0.95,
             "portion_confidence": 0.85,
             "overall_confidence": 0.88,
@@ -94,7 +99,8 @@ GATE_EXAMPLE = {
         {"item_id": "item_2", "type": "portion",
          "question": "Was the rice about a cup, or closer to two?", "removes_kcal_swing": 95},
         {"item_id": "item_3", "type": "portion",
-         "question": "Was there about a tablespoon of oil, or closer to two?", "removes_kcal_swing": 90},
+         "question": "Was there about a tablespoon of oil, or closer to two?",
+         "removes_kcal_swing": 90},
     ],
     "notes_for_user_facing_report": "Calorie range 560-745 pending rice and oil portions.",
 }

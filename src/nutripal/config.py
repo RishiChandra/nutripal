@@ -18,14 +18,31 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     # --- credentials ---
-    usda_fdc_api_key: str | None = Field(default=None, description="USDA FoodData Central key (free).")
-    anthropic_api_key: str | None = Field(default=None, description="Also read natively by the Anthropic SDK.")
-
-    # --- model ---
-    vision_model: str = Field(
-        default="claude-sonnet-5",
-        description="Multimodal model for Pass 1/2 vision and Pass 3 question phrasing.",
+    usda_fdc_api_key: str | None = Field(
+        default=None, description="USDA FoodData Central key (free)."
     )
+    anthropic_api_key: str | None = Field(
+        default=None, description="Also read natively by the Anthropic SDK."
+    )
+
+    # --- models (each pass independently configurable) ---
+    default_model: str = Field(
+        default="claude-sonnet-5",
+        description="Fallback model for any pass that does not set its own.",
+    )
+    pass1_model: str | None = Field(default=None, description="Blind vision pass.")
+    pass2_model: str | None = Field(default=None, description="Reconcile-with-notes pass.")
+    pass3_model: str | None = Field(default=None, description="Clarification-gate pass.")
+    max_tokens: int = Field(default=16000, description="Per-call output cap (non-streaming safe).")
+
+    def model_for(self, pass_name: Literal["pass1", "pass2", "pass3"]) -> str:
+        """Resolve the model id for a pass: per-pass override first, then the shared default."""
+        override = {
+            "pass1": self.pass1_model,
+            "pass2": self.pass2_model,
+            "pass3": self.pass3_model,
+        }[pass_name]
+        return override or self.default_model
 
     # --- deterministic layer ---
     cache_path: Path = Field(
