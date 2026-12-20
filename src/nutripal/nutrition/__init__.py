@@ -12,6 +12,7 @@ from __future__ import annotations
 from .cache import ResolutionCache
 from .client import NUTRIENT_NUMBERS, USDAFoodDataCentral
 from .compute import aggregate, scale_item
+from .matching import match_score
 from .pipeline import build_meal_report, default_db_and_cache
 from .resolve import NO_MATCH_DESCRIPTION, resolve_food
 from .types import Cache, FoodHit, NutritionDB, ResolvedFood
@@ -25,6 +26,7 @@ __all__ = [
     # resolve
     "resolve_food",
     "NO_MATCH_DESCRIPTION",
+    "match_score",
     # compute
     "scale_item",
     "aggregate",

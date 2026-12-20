@@ -27,13 +27,18 @@ class Settings(BaseSettings):
 
     # --- models (each pass independently configurable) ---
     default_model: str = Field(
-        default="claude-sonnet-5",
+        default="claude-opus-5-5",
         description="Fallback model for any pass that does not set its own.",
     )
     pass1_model: str | None = Field(default=None, description="Blind vision pass.")
     pass2_model: str | None = Field(default=None, description="Reconcile-with-notes pass.")
     pass3_model: str | None = Field(default=None, description="Clarification-gate pass.")
     max_tokens: int = Field(default=16000, description="Per-call output cap (non-streaming safe).")
+    refusal_fallback: bool = Field(
+        default=True,
+        description="On models that support it, let the API re-run a declined request on a "
+        "fallback model (server-side fallbacks beta).",
+    )
 
     def model_for(self, pass_name: Literal["pass1", "pass2", "pass3"]) -> str:
         """Resolve the model id for a pass: per-pass override first, then the shared default."""
