@@ -12,9 +12,11 @@ from types import SimpleNamespace
 import pytest
 
 from nutripal.config import Settings
+from nutripal.gate import evaluate_gate
 from nutripal.model import image_block, prompts, run_pass1, run_pass2, run_pass3
 from nutripal.model.runner import FALLBACK_BETA, PassError
-from nutripal.schemas import GateOutput, MealReport, Pass1Output, Pass2Output
+from nutripal.nutrition import ResolvedFood, aggregate, scale_item
+from nutripal.schemas import DbMatch, MealReport, Pass1Output, Pass2Output, Portion
 
 PASS1_JSON = (
     '{"items":[{"id":"item_1","name":"chicken","state":"grilled",'
@@ -28,7 +30,7 @@ PASS2_JSON = (
     '"recognition_confidence":0.95,"portion_confidence":0.85,"overall_confidence":0.88,'
     '"reconciliation":{"signal":"agrees","action":"ok"}}],"meal_confidence":0.82}'
 )
-GATE_JSON = '{"gate":"pass","total_kcal_point":0,"total_kcal_swing":0,"finalize":true}'
+PHRASED_JSON = '{"questions":[{"item_id":"item_1","question":"One chicken breast, or two?"}]}'
 
 
 class _Block:
@@ -117,8 +119,66 @@ def test_run_pass2_uses_override_model_no_images_and_embeds_notes():
 # --- pass 3 -----------------------------------------------------------------
 
 
-def test_run_pass3_builds_thresholds_and_report():
-    client = FakeClient(GATE_JSON)
+def _wide_chicken():
+    """A one-item meal the code gate asks about: 110-250 g at 1.65 kcal/g swings 231 kcal."""
+    item = scale_item(
+        id="item_1",
+        name="chicken breast",
+        portion=Portion(grams=170, grams_low=110, grams_high=250, description="one breast"),
+        resolved=ResolvedFood(
+            db_match=DbMatch(fdc_id=1, description="Chicken, breast", match_confidence=0.97),
+            per_g={"kcal": 1.65},
+        ),
+        recognition_confidence=0.95,
+    )
+    report = aggregate([item], swing_mode="linear")
+    return evaluate_gate(report), report
+
+
+def test_run_pass3_words_only_the_chosen_questions():
+    gate, report = _wide_chicken()
+    client = FakeClient(PHRASED_JSON)
+
+    out = run_pass3(gate, report, client=client, settings=Settings(pass3_model="claude-haiku-4-5"))
+
+    call = client.messages.calls[0]
+    assert call["model"] == "claude-haiku-4-5"
+    assert call["system"] == prompts.PASS3_SYSTEM
+    user_text = call["messages"][0]["content"][-1]["text"]
+    assert '"item_id": "item_1"' in user_text and '"type": "portion"' in user_text
+    assert '"grams_low": 110.0' in user_text and '"portion_description": "one breast"' in user_text
+    assert "kcal" not in user_text  # the model words the question; the math stays in code
+    assert out.clarifications[0].question == "One chicken breast, or two?"
+    # nothing but the wording changed
+    assert out.clarifications[0].removes_kcal_swing == gate.clarifications[0].removes_kcal_swing
+    assert out.model_dump(exclude={"clarifications"}) == gate.model_dump(
+        exclude={"clarifications"}
+    )
+
+
+def test_run_pass3_identity_question_carries_the_gates_reason():
+    item = scale_item(
+        id="item_1",
+        name="cheese bagel",
+        portion=Portion(grams=110, grams_low=105, grams_high=115),
+        resolved=ResolvedFood(
+            db_match=DbMatch(
+                fdc_id=2, description="Pretzels, soft, topped with cheese", match_confidence=0.44
+            ),
+            per_g={"kcal": 3.4},
+        ),
+        recognition_confidence=0.9,
+    )
+    report = aggregate([item], swing_mode="linear")
+    client = FakeClient('{"questions":[]}')
+    out = run_pass3(evaluate_gate(report), report, client=client, settings=Settings())
+    user_text = client.messages.calls[0]["messages"][0]["content"][-1]["text"]
+    assert '"type": "identity"' in user_text
+    assert "Pretzels, soft, topped with cheese" in user_text  # the alternative worth naming
+    assert out.clarifications[0].question == "What exactly was the cheese bagel?"  # fallback
+
+
+def test_run_pass3_skips_the_model_when_nothing_to_ask():
     report = MealReport(
         items=[],
         totals={"kcal": 0.0},
@@ -126,14 +186,10 @@ def test_run_pass3_builds_thresholds_and_report():
         total_kcal_swing=0.0,
         kcal_band=(0.0, 0.0),
     )
-    out = run_pass3(report, client=client, settings=Settings(pass3_model="claude-haiku-4-5"))
-
-    assert isinstance(out, GateOutput)
-    assert out.finalize is True
-    call = client.messages.calls[0]
-    assert call["model"] == "claude-haiku-4-5"
-    user_text = call["messages"][0]["content"][-1]["text"]
-    assert "THRESHOLDS" in user_text and "REPORT" in user_text
+    gate = evaluate_gate(report)
+    client = FakeClient()  # any call would fail: no responses queued
+    assert run_pass3(gate, report, client=client, settings=Settings()) is gate
+    assert client.messages.calls == []
 
 
 # --- helpers ----------------------------------------------------------------
@@ -188,10 +244,12 @@ def test_refusal_raises_pass_error_with_category():
 
 
 def test_every_pass_requests_structured_output_for_its_schema():
-    client = FakeClient(PASS1_JSON, PASS2_JSON)
+    gate, report = _wide_chicken()
+    client = FakeClient(PASS1_JSON, PASS2_JSON, PHRASED_JSON)
     run_pass1([], client=client, settings=_settings())
     run_pass2("{}", "", client=client, settings=_settings())
-    expected = ({"items", "scene"}, {"meal_confidence"})
+    run_pass3(gate, report, client=client, settings=_settings())
+    expected = ({"items", "scene"}, {"meal_confidence"}, {"questions"})
     for call, fields in zip(client.messages.calls, expected, strict=True):
         fmt = call["output_config"]["format"]
         assert fmt["type"] == "json_schema"

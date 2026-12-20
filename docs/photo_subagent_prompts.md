@@ -14,9 +14,10 @@ flowchart TD
     B --> C["Pass 2 · Reconcile with notes<br/>adjust grams, confidence"]:::llm
     T -.-> C
     C --> D["code · Rescale + aggregate<br/>kcal_swing per item, totals, band"]:::code
-    D --> E{"Pass 3 · Gate<br/>calorie swing within tolerance?"}:::llm
+    D --> E{"code · Gate<br/>swing within tolerance?<br/>identity and DB match sure?"}:::code
     E -->|"yes"| R[/"Report · items, macros,<br/>confidence, calorie range"/]:::out
-    E -->|"no"| Q["Ask user · one voice question"]:::ask
+    E -->|"no"| W["Pass 3 · Word the questions<br/>the gate chose"]:::llm
+    W --> Q["Ask user · one-breath voice questions"]:::ask
     Q -.->|"answer"| C
 
     classDef in fill:#e8f0ff,stroke:#3b7bf6,color:#12294d;
@@ -197,7 +198,7 @@ Reconcile and return the JSON.
 
 Two code touchpoints. Neither uses the model. The first runs after Pass 1 to attach nutrition
 data; the second runs after Pass 2 to re-scale with the final grams and produce everything
-Pass 3 needs. Keep all macro numbers and arithmetic here — the model only ever supplies
+the gate needs. Keep all macro numbers and arithmetic here — the model only ever supplies
 `db_query` and grams.
 
 ```python
@@ -255,6 +256,7 @@ def aggregate(items):
     return {"items": items, "totals": totals,
             "total_kcal_point": total_kcal,
             "total_kcal_swing": total_kcal_swing,
+            "swing_aggregation": "linear",                        # the gate combines swings the same way
             "kcal_band": [lo, hi]}
 ```
 
@@ -265,10 +267,10 @@ Practical notes:
 - **Preparation drives density.** "chicken breast" raw vs. grilled vs. fried have different
   kcal/g — that's why Pass 1 emits `state` and it flows into the lookup.
 - **`match_confidence` is a third gate signal.** A weak DB match means `kcal_per_g` itself may
-  be off, exactly like a mis-identification — pass it through to Pass 3 so a poor match can also
-  trigger an identity question, not just low `recognition_confidence`.
+  be off, exactly like a mis-identification — so the gate checks it against `match_threshold`,
+  and a poor match triggers an identity question too, not just low `recognition_confidence`.
 - **Round only at the edges.** Keep full precision through the math; round for display and for
-  the JSON handed to Pass 3.
+  the report the gate reads.
 
 ---
 
@@ -291,88 +293,157 @@ parsley (~0.4 kcal/g) is ~1 kcal. So a tiny point estimate can still earn a ques
 big-but-tightly-bounded item won't. This is a value-of-information gate: ask the question that
 removes the most calorie uncertainty.
 
+**The decision is code; the model only words the questions.** The ask-or-report logic is
+thresholds, so it runs as a pure function — `nutripal.gate.evaluate_gate(report, thresholds,
+asked)` — that returns the whole Pass 3 output below. A meal that passes never reaches the model.
+Otherwise one short model call (`run_pass3`) words the chosen questions for voice: it sees only
+those questions and changes only their wording.
+
+### The gate (code)
+
+Thresholds live in `GateThresholds`; tune them against Nutrition5k.
+
+| Threshold | Default | Meaning |
+|---|---|---|
+| `band_tolerance_kcal` | 120 | The meal passes only if `total_kcal_swing` is at most this. |
+| `item_swing_kcal` | 60 | An item with `kcal_swing` over this needs a portion question. |
+| `material_kcal` | 40 | An item with `kcal_high` below this never gets an identity question. |
+| `id_threshold` | 0.6 | `recognition_confidence` below this, on a material photo item, raises an identity question. |
+| `match_threshold` | 0.7 | `match_confidence` below this, on a material item, raises an identity question. Correct USDA matches score 0.8–1.0; partial ones score lower: "Spaghetti sauce" for "spaghetti with marinara sauce" scores 0.67, and the Nutrition5k pilot's cheese bagel → "Pretzels, soft, topped with cheese" scored 0.44. |
+| `max_questions` | 2 | Questions asked per round, at most. |
+
+**Drivers** are the reasons a meal can't pass. There are two kinds:
+
+- **Portion.** Every item with `kcal_swing > item_swing_kcal`. Then, while the meal's swing is
+  still over `band_tolerance_kcal`, the next-largest swings. Each question is taken to remove its
+  item's swing, so these are the fewest questions that would bring the meal back within
+  tolerance. The remaining swings combine the way the report's did: a linear sum by default,
+  quadrature if configured.
+- **Identity.** A calorically material item (`kcal_high >= material_kcal`) with
+  `recognition_confidence < id_threshold` or `match_confidence < match_threshold`. A wrong ID or
+  a wrong DB match means `kcal_per_g` itself is wrong, which the portion range does NOT
+  capture. Recognition counts for photo items only: the user named any item added from notes,
+  whose recognition score just means "not seen" (0.0 in Pass 2's example). An item with no DB
+  match always qualifies: it counts as 0 kcal, but its calories are really unknown.
+
+The meal **passes** when there are no drivers. Otherwise the gate picks the questions:
+
+- At most one question per item per round, identity before portion. A portion answer would only
+  rescale a food whose calories per gram are in doubt.
+- Ranked by the calorie uncertainty each removes. Items with no DB match come first, then the
+  portion drivers by `kcal_swing`, then the other identity drivers by `kcal_high`. At most
+  `max_questions`.
+- Never the same `(item, type)` twice in one meal: the next question in line takes its place.
+  Asking "cheese bagel or soft pretzel?" again can't fix a weak DB match.
+- `finalize` is true once nothing is left to ask: the meal passed, or every driver's question
+  was already asked.
+
+Each question leaves the gate with a plain fallback wording ("Roughly how much white rice was
+there?"); Pass 3 replaces it.
+
 ### System
 
 ```
-You decide whether Nutri Pal's meal estimate is confident enough to finalize, and if not,
-you write the smallest set of spoken questions that would most shrink the meal's calorie
-uncertainty.
+You word the clarifying questions Nutri Pal's voice assistant is about to ask about a meal.
+Code has already decided that the meal needs them, which foods to ask about, and whether each
+question is about the PORTION (how much there was) or the IDENTITY (what the food is). Don't
+revisit those decisions: write exactly one question per entry, for that entry's item_id.
 
-For each item you are given:
-  kcal_point              calories at the best-estimate grams
-  kcal_low, kcal_high     calories at the low/high ends of the portion range
-  kcal_swing              kcal_high - kcal_low  (this item's calorie uncertainty)
-  recognition_confidence  how sure the item's identity is
-and for the meal: total_kcal_point and total_kcal_swing.
-
-IMPACT IS kcal_swing, NOT share of the total. An item with a small point estimate can still
-have a large swing if it is calorie-dense and its portion is uncertain (oil, butter, nut
-butter, dressing, cheese, syrup). An item that is a big share of calories but tightly bounded
-needs no question.
-
-Two failure modes, two kinds of question:
-- PORTION uncertainty -> large kcal_swing. Ask a portion question ("about a tablespoon of oil,
-  or two?"). The answer collapses that swing.
-- IDENTITY uncertainty -> low recognition_confidence on a calorically material item. A wrong
-  ID means kcal_per_g itself is wrong, which the portion range does NOT capture. Ask an
-  identity question ("is that olive oil, or butter?").
-
-Decide:
-- PASS if total_kcal_swing <= band_tolerance_kcal
-  AND no single item has kcal_swing > item_swing_kcal
-  AND no item with kcal_high >= material_kcal has recognition_confidence < id_threshold.
-- Otherwise NEEDS_CLARIFICATION.
-
-When asking, rank by the calorie uncertainty each question removes: biggest kcal_swing first,
-then identity risks on material items. Ask at most max_questions. Phrase each as ONE short
-spoken question with a concrete anchor, targeting the specific failure mode.
+Each question is spoken aloud and must be answerable in one breath:
+- One short question, 15 words or fewer. No greeting, preamble or explanation of why you ask.
+- Give a concrete anchor: two everyday options the user can pick between or correct.
+- PORTION: turn grams_low and grams_high into everyday units for that food (cups, tablespoons,
+  slices, pieces, a fist, a palm) and offer them as the two options: "Was the rice about a
+  cup, or closer to two?" Use grams only when no everyday unit fits.
+- IDENTITY: offer what it looked like and the likeliest alternative with different calories:
+  "Was that olive oil, or butter?" When the reason says the database matched it to an entry
+  that may be a different food, name that entry in plain words as the alternative: "Was that a
+  cheese bagel, or a soft pretzel?" When the reason says no database entry was found, just ask
+  what the food was.
+- Never mention calories, confidence, scores or the database.
 
 Return ONLY valid JSON.
 ```
 
 ### User
 
+Only the chosen questions: portion entries carry the gram range (and the portion description
+from Pass 1/2), identity entries carry the gate's reason. No calories, thresholds or report.
+
 ```
-THRESHOLDS: { "band_tolerance_kcal": 120, "item_swing_kcal": 60, "material_kcal": 40, "id_threshold": 0.6, "max_questions": 2 }
+QUESTIONS:
+[
+  {"item_id": "item_2", "type": "portion", "food": "white rice",
+   "grams": 210.0, "grams_low": 175.0, "grams_high": 248.0,
+   "portion_description": "a heaped scoop"},
+  {"item_id": "added_1", "type": "portion", "food": "olive oil",
+   "grams": 10.0, "grams_low": 5.0, "grams_high": 15.0}
+]
 
-REPORT:
-{ "items": [ ...each with kcal_point, kcal_low, kcal_high, kcal_swing, recognition_confidence... ],
-  "total_kcal_point": 640, "total_kcal_swing": 185 }
+Write one spoken question per entry and return the JSON.
+```
 
-Evaluate and return the JSON.
+An identity entry looks like this:
+
+```
+{"item_id": "item_1", "type": "identity", "food": "cheese bagel",
+ "reason": "the database matched it to \"Pretzels, soft, topped with cheese\", which may be
+            a different food (match 0.44, under 0.7)"}
 ```
 
 ### Output schema
 
+The model returns only the wording:
+
 ```json
 {
-  "gate": "needs_clarification",
-  "total_kcal_point": 640,
-  "total_kcal_swing": 185,
-  "finalize": false,
-  "drivers": [
-    { "item_id": "item_3", "name": "olive oil", "mode": "portion",
-      "kcal_point": 90, "kcal_swing": 90,
-      "reason": "5–15g at ~9 kcal/g — small point estimate, large swing" },
-    { "item_id": "item_2", "name": "white rice", "mode": "portion",
-      "kcal_point": 270, "kcal_swing": 95,
-      "reason": "1–2 cups; dense and wide range" }
-  ],
-  "clarifications": [
-    { "item_id": "item_2", "type": "portion",
-      "question": "Was the rice about a cup, or closer to two?", "removes_kcal_swing": 95 },
-    { "item_id": "item_3", "type": "portion",
-      "question": "Was there about a tablespoon of oil, or closer to two?", "removes_kcal_swing": 90 }
-  ],
-  "notes_for_user_facing_report": "Calorie range 560–745 pending rice and oil portions."
+  "questions": [
+    { "item_id": "item_2", "question": "Was the rice about a cup, or closer to two?" },
+    { "item_id": "added_1", "question": "Was there about a tablespoon of oil, or closer to two?" }
+  ]
 }
 ```
 
-Note that the oil (90 kcal point estimate, ~14% of the meal) would have been *ignored* by a
+Code swaps that wording into the gate's output by `item_id` (`apply_phrasing`). A question the
+model skips keeps its fallback wording, and wording for any other item is ignored. Everything
+else in the Pass 3 output comes from the gate. For the meal above (grilled chicken 160–180 g,
+white rice 175–248 g, and olive oil the user mentioned, 5–15 g):
+
+```json
+{
+  "gate": "needs_clarification",
+  "total_kcal_point": 641.9,
+  "total_kcal_swing": 216.3,
+  "finalize": false,
+  "drivers": [
+    { "item_id": "item_2", "name": "white rice", "mode": "portion",
+      "kcal_point": 273.0, "kcal_swing": 94.9,
+      "reason": "a 95 kcal swing (175-248 g at 1.3 kcal/g), over 60" },
+    { "item_id": "added_1", "name": "olive oil", "mode": "portion",
+      "kcal_point": 88.4, "kcal_swing": 88.4,
+      "reason": "a 88 kcal swing (5-15 g at 8.8 kcal/g), over 60" }
+  ],
+  "clarifications": [
+    { "item_id": "item_2", "type": "portion",
+      "question": "Was the rice about a cup, or closer to two?", "removes_kcal_swing": 94.9 },
+    { "item_id": "added_1", "type": "portion",
+      "question": "Was there about a tablespoon of oil, or closer to two?", "removes_kcal_swing": 88.4 }
+  ],
+  "notes_for_user_facing_report": "About 642 kcal (range 536-752), pending the white rice portion and the olive oil portion."
+}
+```
+
+`removes_kcal_swing` is the item's swing, which a portion answer collapses. An identity answer
+fixes `kcal_per_g` instead, an error the swing doesn't measure, and an item with no DB match
+gets `null`.
+
+Note that the oil (88 kcal point estimate, ~14% of the meal) would have been *ignored* by a
 share-of-total gate, but its swing is nearly as large as the rice's — so it correctly earns a
-question. The `clarifications[]` array is what your orchestrator turns into speech. The user's
-answer gets appended to the notes and re-enters at **Pass 2** (reconcile), not Pass 1 — the
-photo estimate stays fixed; the answer just sharpens the reconciliation.
+question. The chicken, the biggest share of the meal at 280 kcal, is tightly bounded and isn't
+asked about. And the oil gets a portion question, not an identity one: the user named it. The
+`clarifications[]` array is what your orchestrator turns into speech. The user's answer gets
+appended to the notes and re-enters at **Pass 2** (reconcile), not Pass 1 — the photo estimate
+stays fixed; the answer just sharpens the reconciliation.
 
 ---
 
@@ -385,9 +456,9 @@ photo estimate stays fixed; the answer just sharpens the reconciliation.
 - **Keep macros out of the model.** Pass 1's `db_query` + grams is enough for a deterministic
   lookup; letting the model emit protein/carb/fat numbers reintroduces the hallucination you
   designed this pipeline to avoid.
-- **Start with the gate as pure code.** The threshold logic in Pass 3's system prompt is
-  simple enough to implement directly; reserve the model for phrasing the questions until you
-  need fuzzier judgment.
+- **The gate is pure code.** The threshold logic runs in `nutripal.gate`; the model only words
+  the questions, and is not called at all for a meal that passes. Tune `GateThresholds` against
+  Nutrition5k, and bring the model back into the decision only if you need fuzzier judgment.
 - **Combining item swings into `total_kcal_swing`.** Linear sum (`Σ kcal_swing`) is the
   conservative worst case — every item wrong in the same direction. Quadrature
   (`√Σ kcal_swing²`) assumes errors are independent and partially cancel, which is more

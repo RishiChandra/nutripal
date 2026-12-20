@@ -52,6 +52,7 @@ def scale_item(
     return ScaledItem(
         id=id,
         name=name,
+        portion=portion,
         db_match=resolved.db_match,
         per_g=per_g,
         macros=macros,
@@ -121,5 +122,6 @@ def aggregate(items: list[ScaledItem], swing_mode: str | None = None) -> MealRep
         totals=_round_macros(totals),
         total_kcal_point=round(total_kcal, MACRO_ROUND),
         total_kcal_swing=round(total_kcal_swing, MACRO_ROUND),
+        swing_aggregation="quadrature" if swing_mode == "quadrature" else "linear",
         kcal_band=(round(band_low), round(band_high)),
     )
