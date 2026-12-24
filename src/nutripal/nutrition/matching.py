@@ -1,0 +1,193 @@
+"""How well does a nutrition-DB entry match the model's ``db_query``? A 0-1 score.
+
+The score becomes ``match_confidence`` downstream: high means the entry's calories per gram
+can be trusted, low means the food's identity is in doubt and the Pass-3 gate may ask about it.
+It is token overlap, adjusted for how USDA describes foods
+(e.g. "Chicken, broilers or fryers, breast, skinless, boneless, meat only, cooked, grilled"):
+
+- coverage: the share of the query's words the entry contains. FoodData Central's synonym
+  fields count too: ``commonNames`` (SR Legacy lists "spaghetti" under "Pasta, cooked") in full,
+  ``additionalDescriptions`` (FNDDS lists "gingerbread man" under "Cookie, molasses") at half
+  weight, because they name kinds the code covers rather than true aliases.
+- extras: each word the entry has that the query didn't ask for costs something, e.g.
+  "chocolate" in a gingerbread search or "corn, peanut" in an olive-oil search. Descriptive
+  qualifiers such as "boneless" or "enriched" cost much less.
+- preparation: a raw-vs-cooked mismatch, or frying/breading nobody asked for, cuts the score,
+  because those change calories per gram the most. Matching the item's ``state`` adds a little.
+- brands: restaurant and brand names nobody asked for (SR Legacy has many) cut it slightly.
+
+Everything here is pure string work: no I/O, no model, no nutrient values.
+"""
+from __future__ import annotations
+
+import re
+
+CONTENT_EXTRA_COST = 0.25  # per unrequested content word, e.g. "chocolate"
+QUALIFIER_EXTRA_COST = 0.03  # per unrequested qualifier, e.g. "boneless", "enriched"
+DESCRIPTOR_WEIGHT = 0.5  # a query word matched only through additionalDescriptions
+STATE_MATCH_BONUS = 0.05  # per preparation word from ``state`` the entry also has
+RAW_COOKED_CONFLICT = 0.6  # asked for cooked, got raw (or the reverse)
+UNREQUESTED_FAT = 0.75  # fried/breaded/battered when the query didn't say so
+UNREQUESTED_BRAND = 0.9  # e.g. "APPLEBEE'S, french fries" for "french fries"
+
+_STOPWORDS = frozenset(
+    {"a", "an", "and", "or", "of", "the", "with", "in", "on", "to", "for", "from", "as", "by",
+     "at", "nfs", "ns"}
+)
+# Clauses naming what the food does NOT have ("NS as to fat", "without salt", "skin not
+# eaten") and SR Legacy boilerplate ("broilers or fryers", "meat only") are dropped before
+# matching, so they never count as words the food has.
+_IGNORED = re.compile(
+    r"\bns as to\b[^,;]*|\b(?:without|no|not)\b[^,;]*|\bbroilers? or fryers?\b|\bmeat only\b"
+)
+_NON_WORD = re.compile(r"[^a-z0-9]+")
+_PHRASE_BREAK = re.compile(r"[;,]|\bor\b")
+_BRAND = re.compile(r"[A-Za-z']*[A-Z]{3,}[A-Za-z']*")  # SR Legacy writes brands in capitals
+_NOT_BRANDS = frozenset({"NFS", "NS", "USDA"})
+
+
+def _stem(word: str) -> str:
+    """Crude singular form, so "cookies"/"cookie", "berries"/"berry", "fries"/"fried" agree."""
+    if len(word) > 4 and word.endswith(("ies", "ied")):
+        return word[:-3] + "y"
+    if len(word) > 3 and word.endswith("ie"):
+        return word[:-2] + "y"
+    if len(word) > 4 and word.endswith("oes"):
+        return word[:-2]
+    if len(word) > 4 and word.endswith(("ches", "shes", "sses", "xes")):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+def _words(text: str | None) -> list[str]:
+    """Normalized content words, in order."""
+    text = _IGNORED.sub(" ", (text or "").lower())
+    return [_stem(w) for w in _NON_WORD.split(text) if len(w) > 1 and w not in _STOPWORDS]
+
+
+def words(text: str | None) -> list[str]:
+    """The words the matcher compares: lowercased, singular, without stopwords or absent things."""
+    return _words(text)
+
+
+def _vocab(*words: str) -> frozenset[str]:
+    return frozenset(_stem(w) for w in words)
+
+
+# Unrequested, these barely change what the food is.
+QUALIFIERS = _vocab(
+    "added", "all", "boneless", "broiler", "commercial", "commercially", "commodity", "cooking",
+    "drained", "enriched", "fat", "fish", "fluid", "fresh", "frozen", "fryer", "grain", "heat",
+    "home", "homemade", "includes", "ingredient", "lean", "liquids", "long", "low", "made",
+    "mature", "medium", "moist", "nuts", "only", "plain", "prepared", "purchased", "ready",
+    "reduced", "regular", "retail", "salt", "salted", "seeds", "separable", "serve", "short",
+    "skinless", "sodium", "solids", "style", "trimmed", "type", "unenriched", "unsalted",
+    "usda", "varieties", "whole",
+)
+# Shape and serving words say nothing about composition, so the query's are ignored.
+SHAPES = _vocab(
+    "bowl", "chunk", "cube", "cubed", "cup", "filet", "fillet", "half", "halves", "handful",
+    "large", "mini", "piece", "plate", "portion", "scoop", "serving", "side", "slice", "sliced",
+    "small", "stick", "strip", "wedge",
+)
+COOKED = _vocab(
+    "baked", "barbecued", "bbq", "boiled", "braised", "broiled", "canned", "cooked", "fried",
+    "grilled", "heated", "microwaved", "poached", "roasted", "sauteed", "scrambled", "simmered",
+    "steamed", "stewed", "toasted",
+)
+RAW = _vocab("raw", "uncooked", "dry")
+FATTY = _vocab("battered", "batter", "breaded", "crispy", "fried", "fritter", "tempura")
+_GENERIC_COOKED = _stem("cooked")
+_PLAUSIBLE_UNASKED = COOKED | {_stem("raw")}  # cheap when the query says nothing about prep
+
+
+def _phrases(field: str | None) -> list[set[str]]:
+    """Split an FDC synonym field into phrases: ';'/',' separate entries, 'or' alternatives."""
+    return [words for part in _PHRASE_BREAK.split(field or "") if (words := set(_words(part)))]
+
+
+def _brands(description: str) -> set[str]:
+    names = (re.sub(r"'s$", "", name, flags=re.IGNORECASE) for name in _BRAND.findall(description))
+    return {word for name in names if name not in _NOT_BRANDS for word in _words(name)}
+
+
+def relevance(
+    query: str,
+    description: str,
+    *,
+    prep: str | None = None,
+    common_names: str = "",
+    additional_descriptions: str = "",
+) -> float:
+    """Ranking score for one candidate. Usually 0-1; a little above 1 when an exact match also
+    matches the preparation, so equal matches still sort by preparation. ``match_score`` clamps.
+    """
+    core = set(_words(query))
+    if core - SHAPES:
+        core -= SHAPES  # "salmon fillet" -> salmon, but "half and half" stays whole
+    if not core:
+        return 0.0
+    asked = core | set(_words(prep))
+    state = asked - core
+    entry = _words(description)
+    have = set(entry)
+
+    # A synonym counts only when the query names it in full ("spaghetti", not "pizza" for
+    # "pizza sauce").
+    direct = core & have
+    named = {w for p in _phrases(common_names) if p <= asked for w in p & core} - direct
+    described = {
+        w for p in _phrases(additional_descriptions) if p <= asked for w in p & core
+    } - direct - named
+    coverage = (len(direct) + len(named) + DESCRIPTOR_WEIGHT * len(described)) / len(core)
+
+    extras = have - asked
+    if named and entry:
+        extras.discard(entry[0])  # the DB's own name for what the query called by a common name
+    asked_cooked, asked_raw = bool(asked & COOKED), bool(asked & RAW)
+    if asked_cooked:
+        extras.discard(_GENERIC_COOKED)  # "cooked" fits any cooking method
+        if have & asked & COOKED:
+            extras -= COOKED  # alternatives, as in "baked or broiled" when "baked" was asked
+    silent_on_prep = not (asked_cooked or asked_raw)
+    cost = sum(
+        QUALIFIER_EXTRA_COST
+        if word in QUALIFIERS or word in SHAPES or (silent_on_prep and word in _PLAUSIBLE_UNASKED)
+        else CONTENT_EXTRA_COST
+        for word in extras
+    )
+    score = (coverage + STATE_MATCH_BONUS * len(state & have)) / (1 + cost)
+
+    have_cooked, have_raw = bool(have & COOKED), bool(have & RAW)
+    if (asked_cooked and not asked_raw and have_raw and not have_cooked) or (
+        asked_raw and not asked_cooked and have_cooked and not have_raw
+    ):
+        score *= RAW_COOKED_CONFLICT
+    if (have & FATTY) - asked:
+        score *= UNREQUESTED_FAT
+    if _brands(description) - asked:
+        score *= UNREQUESTED_BRAND
+    return score
+
+
+def match_score(
+    query: str,
+    description: str,
+    *,
+    prep: str | None = None,
+    common_names: str = "",
+    additional_descriptions: str = "",
+) -> float:
+    """0-1 confidence that ``description`` is the food ``query`` (prepared as ``prep``) names."""
+    return min(
+        1.0,
+        relevance(
+            query,
+            description,
+            prep=prep,
+            common_names=common_names,
+            additional_descriptions=additional_descriptions,
+        ),
+    )

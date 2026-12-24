@@ -2,10 +2,15 @@
 
 Network is never touched: a ``FakeDB`` implements the ``NutritionDB`` protocol with fixed
 per-100g nutrients, so the arithmetic (resolve -> scale -> aggregate -> report) is verified
-against exact hand-computed numbers.
+against exact hand-computed numbers. The USDA client runs against ``httpx.MockTransport``
+serving FDC-shaped JSON.
 """
 from __future__ import annotations
 
+import json
+import sqlite3
+
+import httpx
 import pytest
 
 from nutripal.config import get_settings
@@ -17,10 +22,11 @@ from nutripal.nutrition import (
     aggregate,
     build_meal_report,
     default_db_and_cache,
+    match_score,
     resolve_food,
     scale_item,
 )
-from nutripal.nutrition.client import _match_score
+from nutripal.nutrition.client import DEFAULT_DATA_TYPES, per_100g
 from nutripal.nutrition.types import FoodHit
 from nutripal.schemas import Pass2Output, Portion
 
@@ -240,12 +246,129 @@ def test_cache_persists_to_disk(tmp_path):
         assert reopened.get("q", None) is None  # state is part of the key
 
 
-# --- client scoring + factory ---------------------------------------------
+def test_cache_drops_entries_written_by_older_resolution_logic(tmp_path):
+    path = tmp_path / "nutrition.sqlite"
+    stale = ResolvedFood.model_validate(
+        {"db_match": {"description": "Oil, corn, peanut, and olive", "match_confidence": 0.27}}
+    )
+    conn = sqlite3.connect(path)  # a pre-versioning file: user_version 0
+    conn.execute("CREATE TABLE resolutions (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute(
+        "INSERT INTO resolutions VALUES (?, ?)",
+        (ResolutionCache._key("olive oil", None), stale.model_dump_json()),
+    )
+    conn.commit()
+    conn.close()
+
+    with ResolutionCache(path) as cache:
+        assert cache.get("olive oil", None) is None
+        cache.set("olive oil", None, stale)
+    with ResolutionCache(path) as reopened:  # same version: entries survive
+        assert reopened.get("olive oil", None) == stale
 
 
-def test_match_score_exact_is_one():
-    assert _match_score("olive oil", "olive oil") == 1.0
-    assert _match_score("olive oil", "granola bar") < 0.5
+# --- USDA client (mocked HTTP) ---------------------------------------------
+
+
+def _food(fdc_id, description, *, data_type="SR Legacy", nutrients=None, **fields):
+    """One FDC search result; ``nutrients`` maps USDA nutrient numbers to per-100g values."""
+    return {
+        "fdcId": fdc_id,
+        "description": description,
+        "dataType": data_type,
+        "foodNutrients": [
+            {"nutrientNumber": number, "value": value}
+            for number, value in (nutrients or {}).items()
+        ],
+        **fields,
+    }
+
+
+OIL_NUTRIENTS = {"208": 884, "203": 0, "205": 0, "204": 100}
+
+
+def _usda(foods, requests=None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if requests is not None:
+            requests.append(request)
+        return httpx.Response(200, json={"foods": foods})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    return USDAFoodDataCentral("test-key", client=client)
+
+
+def test_usda_client_ranks_candidates_instead_of_taking_the_first():
+    requests = []
+    db = _usda(
+        [
+            _food(1, "Oil, corn, peanut, and olive", nutrients=OIL_NUTRIENTS),
+            _food(2, "Oil, olive, extra virgin", data_type="Foundation"),  # no energy: skipped
+            _food(3, "Oil, olive, salad or cooking", nutrients=OIL_NUTRIENTS),
+        ],
+        requests,
+    )
+    hit = db.search("olive oil")
+
+    assert hit.fdc_id == 3
+    assert hit.per_100g == {"kcal": 884, "protein": 0, "carb": 0, "fat": 100}
+    assert hit.score == round(match_score("olive oil", "Oil, olive, salad or cooking"), 3)
+
+    (request,) = requests
+    assert request.method == "POST"
+    assert request.headers["X-Api-Key"] == "test-key"
+    assert "test-key" not in str(request.url)  # never in URLs, logs or error messages
+    body = json.loads(request.content)
+    assert body == {"query": "olive oil", "dataType": DEFAULT_DATA_TYPES, "pageSize": 50}
+    assert "Survey (FNDDS)" in DEFAULT_DATA_TYPES
+
+
+def test_usda_client_uses_prep_to_rank_not_to_search():
+    requests = []
+    db = _usda(
+        [
+            _food(1, "Rice, white, long-grain, regular, raw, enriched", nutrients={"208": 365}),
+            _food(2, "Rice, white, cooked, NS as to fat", nutrients={"208": 129}),
+        ],
+        requests,
+    )
+    hit = db.search("white rice", prep="steamed")
+    assert hit.fdc_id == 2
+    assert json.loads(requests[0].content)["query"] == "white rice"
+
+
+def test_usda_client_counts_common_names():
+    db = _usda(
+        [
+            _food(1, "Spaghetti sauce", nutrients={"208": 51}),
+            _food(
+                2,
+                "Pasta, cooked, enriched, without added salt",
+                nutrients={"208": 158},
+                commonNames="macaroni product, spaghetti, elbow macaroni",
+            ),
+        ]
+    )
+    assert db.search("spaghetti", prep="boiled").fdc_id == 2
+
+
+def test_usda_client_returns_none_without_a_usable_match():
+    assert _usda([]).search("olive oil") is None
+    assert _usda([_food(1, "Granola bar", nutrients={"208": 471})]).search("olive oil") is None
+    no_energy = _food(1, "Oil, olive, extra virgin", data_type="Foundation")
+    assert _usda([no_energy]).search("olive oil") is None
+
+
+def test_per_100g_energy_fallbacks():
+    # Foundation foods often report energy only as Atwater values; prefer the specific one.
+    atwater = _food(1, "x", nutrients={"203": 22.5, "204": 1.9, "205": 0, "957": 120, "958": 112})
+    assert per_100g(atwater)["kcal"] == 112
+    # With no energy at all, fall back to 4/4/9 kcal per gram of protein/carb/fat.
+    assert per_100g(_food(2, "x", nutrients={"203": 10, "205": 20, "204": 5}))["kcal"] == 165
+    # Partial macros: energy stays unknown rather than guessed.
+    assert "kcal" not in per_100g(_food(3, "x", nutrients={"203": 10}))
+
+
+# --- factory ---------------------------------------------------------------
 
 
 def test_default_db_and_cache_from_settings(tmp_path, monkeypatch):
