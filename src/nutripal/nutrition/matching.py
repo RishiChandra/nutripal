@@ -67,6 +67,11 @@ def _words(text: str | None) -> list[str]:
     return [_stem(w) for w in _NON_WORD.split(text) if len(w) > 1 and w not in _STOPWORDS]
 
 
+def words(text: str | None) -> list[str]:
+    """The words the matcher compares: lowercased, singular, without stopwords or absent things."""
+    return _words(text)
+
+
 def _vocab(*words: str) -> frozenset[str]:
     return frozenset(_stem(w) for w in words)
 
