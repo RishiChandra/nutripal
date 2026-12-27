@@ -106,6 +106,39 @@ def test_shape_words_are_ignored():
     assert match_score("half and half", "Cream, half and half") > 0.5  # not all shape words
 
 
+def test_an_entry_for_the_with_part_is_a_different_food():
+    # FDC's candidates for the Nutrition5k pilot's caesar salad: the dressing scored 0.97 and
+    # put 542 kcal/100 g on a salad.
+    caesar = [
+        "Salad dressing, caesar dressing, regular",
+        "Caesar dressing",
+        "Caesar salad, with romaine, no dressing",
+    ]
+    assert best("caesar salad with dressing", caesar, prep="raw, dressed") == caesar[2]
+    assert match_score("caesar salad with dressing", caesar[0], prep="raw, dressed") < 0.5
+    spaghetti = ["Spaghetti sauce", "Spaghetti with meat sauce, frozen entree"]
+    assert best("spaghetti with marinara sauce", spaghetti, prep="boiled") == spaghetti[1]
+    potato = ["Potato skins, NFS", "Potato, roasted, NFS"]
+    assert best("potato roasted with skin", potato, prep="roasted") == potato[1]
+    # Without a "with", a dressing is still the right match for a dressing.
+    assert match_score("caesar dressing", "Caesar dressing") == 1.0
+
+
+def test_an_entry_for_a_compound_modifier_is_a_different_food():
+    # "Cherries, raw" tied "Tomatoes, raw" for the pilot's cherry tomatoes and won on FDC's order.
+    cherry = ["Cherries, raw", "Tomatoes, raw"]
+    assert best("cherry tomatoes raw", cherry, prep="raw, whole") == "Tomatoes, raw"
+    assert best("grape tomatoes", ["Grapes, raw", "Tomatoes, grape, raw"]) == "Tomatoes, grape, raw"
+    egg = ["Egg, whole, raw, fresh", "Egg, white, raw, fresh"]
+    assert best("egg whites", egg) == "Egg, white, raw, fresh"
+    assert match_score("egg whites", "Egg, white, raw, fresh") > 0.9
+    # Only a plural food noun makes a compound: not a shape word, not across "and".
+    assert match_score("apple slices", "Apple, raw") > 0.9
+    assert match_score("chicken and potatoes", "Chicken, roasted") == relevance(
+        "chicken potato", "Chicken, roasted"
+    )
+
+
 def test_no_overlap_or_empty_query_scores_zero():
     assert match_score("olive oil", "Granola bar") == 0.0
     assert match_score("", "Olive oil") == 0.0

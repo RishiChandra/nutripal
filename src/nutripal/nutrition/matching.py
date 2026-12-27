@@ -15,6 +15,10 @@ It is token overlap, adjusted for how USDA describes foods
 - preparation: a raw-vs-cooked mismatch, or frying/breading nobody asked for, cuts the score,
   because those change calories per gram the most. Matching the item's ``state`` adds a little.
 - brands: restaurant and brand names nobody asked for (SR Legacy has many) cut it slightly.
+- the food itself: USDA names the food first, so an entry's first phrase says what it is
+  ("Salad dressing, caesar dressing" is a dressing). An entry for the query's "with" part
+  ("caesar salad with dressing"), or for the first noun of a plural compound whose second noun
+  it lacks ("Cherries, raw" for "cherry tomatoes"), is a different food: its score is cut hard.
 
 Everything here is pure string work: no I/O, no model, no nutrient values.
 """
@@ -29,6 +33,8 @@ STATE_MATCH_BONUS = 0.05  # per preparation word from ``state`` the entry also h
 RAW_COOKED_CONFLICT = 0.6  # asked for cooked, got raw (or the reverse)
 UNREQUESTED_FAT = 0.75  # fried/breaded/battered when the query didn't say so
 UNREQUESTED_BRAND = 0.9  # e.g. "APPLEBEE'S, french fries" for "french fries"
+ACCOMPANIMENT = 0.4  # the "with" part: "Salad dressing" for "caesar salad with dressing"
+COMPOUND_MODIFIER = 0.4  # the modifier: "Cherries, raw" for "cherry tomatoes"
 
 _STOPWORDS = frozenset(
     {"a", "an", "and", "or", "of", "the", "with", "in", "on", "to", "for", "from", "as", "by",
@@ -44,6 +50,8 @@ _NON_WORD = re.compile(r"[^a-z0-9]+")
 _PHRASE_BREAK = re.compile(r"[;,]|\bor\b")
 _BRAND = re.compile(r"[A-Za-z']*[A-Z]{3,}[A-Za-z']*")  # SR Legacy writes brands in capitals
 _NOT_BRANDS = frozenset({"NFS", "NS", "USDA"})
+_WITH = re.compile(r"\bwith\b")
+_COORDINATION = re.compile(r"[,/&]|\band\b|\bor\b")
 
 
 def _stem(word: str) -> str:
@@ -101,6 +109,36 @@ RAW = _vocab("raw", "uncooked", "dry")
 FATTY = _vocab("battered", "batter", "breaded", "crispy", "fried", "fritter", "tempura")
 _GENERIC_COOKED = _stem("cooked")
 _PLAUSIBLE_UNASKED = COOKED | {_stem("raw")}  # cheap when the query says nothing about prep
+_NOT_FOOD_NOUNS = QUALIFIERS | SHAPES | COOKED | RAW
+
+
+def _head(description: str) -> str | None:
+    """The food an entry is: the last word of its first phrase, before any "with".
+
+    "Salad dressing, caesar" -> "dressing"; "Spaghetti with tomato sauce" -> "spaghetti".
+    None for names joined by "and"/"or" ("Rice and beans"), which have no single head.
+    """
+    first = _WITH.split(description.split(",", 1)[0].lower(), maxsplit=1)[0]
+    if _COORDINATION.search(first):
+        return None
+    names = _words(first)
+    return names[-1] if names else None
+
+
+def _compounds(text: str) -> list[tuple[str, str]]:
+    """(modifier, head) pairs of adjacent words where the second is plural: "cherry tomatoes".
+
+    English puts the plural on a compound's head noun, so the first word only describes it.
+    Pairs never span "and"/"or"/commas, and shape or preparation words are not heads.
+    """
+    pairs = []
+    for chunk in _COORDINATION.split(_IGNORED.sub(" ", text.lower())):
+        tokens = [w for w in _NON_WORD.split(chunk) if len(w) > 1 and w not in _STOPWORDS]
+        for first, second in zip(tokens, tokens[1:], strict=False):
+            head = _stem(second)
+            if head != second and second.endswith("s") and head not in _NOT_FOOD_NOUNS:
+                pairs.append((_stem(first), head))
+    return pairs
 
 
 def _phrases(field: str | None) -> list[set[str]]:
@@ -169,6 +207,14 @@ def relevance(
         score *= UNREQUESTED_FAT
     if _brands(description) - asked:
         score *= UNREQUESTED_BRAND
+
+    head = _head(description)
+    if head is not None:
+        main, *side = _WITH.split((query or "").lower(), maxsplit=1)
+        if side and head in set(_words(side[0])) - set(_words(main)):
+            score *= ACCOMPANIMENT
+        if any(head == first and second not in have for first, second in _compounds(main)):
+            score *= COMPOUND_MODIFIER
     return score
 
 

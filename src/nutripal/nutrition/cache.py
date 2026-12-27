@@ -15,7 +15,7 @@ from .types import ResolvedFood
 
 # Bump whenever resolution results change (candidate ranking, scoring, nutrient extraction).
 # Files from before versioning read as 0, SQLite's default.
-CACHE_VERSION = 1
+CACHE_VERSION = 2  # 2: entries named after a "with" part or a compound's modifier are cut
 _KEY_SEP = "\x1f"  # ASCII unit separator - cannot collide with spaces in queries/states
 _MEMORY = ":memory:"
 

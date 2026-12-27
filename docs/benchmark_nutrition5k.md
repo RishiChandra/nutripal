@@ -117,6 +117,30 @@ What it says, provisionally:
   than a fixed ±% band around the estimate would. That still points the gate at the
   calorie-heavy items, a sound default, but not yet at the uncertain ones.
 
+### Re-scored with the head-noun matcher (2026-12-23)
+
+The matcher now cuts an entry that names the query's "with" part ("Salad dressing" for "caesar
+salad with dressing") or the first noun of a plural compound ("Cherries" for "cherry
+tomatoes"). Re-scoring the same Pass 1 results changed the match on two of the 19 plates; no
+other plate moved:
+
+| | MAE % before | MAE % after |
+|---|---|---|
+| kcal | 45% | 32% (68 kcal, bias +9%) |
+| fat | 81% | 38% |
+| carb | 49% | 52% |
+| protein | 37% | 40% |
+
+- The caesar plate fell from 1,162 to 558 kcal (true: 286). What's left is mostly portion
+  error: the pizza was 150 g against 85 g.
+- The other plate got worse by luck. "Potato skins" (199 kcal/100 g) had been offsetting Pass 1
+  seeing 200 g of egg whites where there were 472 g; "Potato, roasted" (126 kcal/100 g) is the
+  right entry for what Pass 1 saw.
+- The weak matches now score below the gate's 0.7: caesar salad at 0.53 (the entry has no
+  dressing), and the cheese bagel still at 0.44 (soft pretzel). For the bagel, no rule could
+  tell its head noun apart without breaking category entries like "Beverages, coffee". The fix
+  there is suggestion 6 below.
+
 ## Suggested Pass 1 changes
 
 To A/B against the current prompt on the same plates. None of this should be fitted to
@@ -140,6 +164,12 @@ Nutrition5k's fixed camera and plates, which users' photos won't share.
    20-26 cm, and a wrong plate size scales every item on it. Plates run ~20-28 cm and bowls
    ~15-20 cm; prefer cutlery when it's visible. The product fix is a known reference, such as
    the user's plate size saved once in settings.
+6. **Start `db_query` with the main food noun, the way USDA names foods.** Put qualifiers after
+   it and accompaniments after "with": "bagel, cheese topped", "tomatoes, cherry", "caesar
+   salad with dressing". Today Pass 1 mixes that order with English order ("cherry
+   tomatoes"), so the matcher can't trust the first word. Once Pass 1 is consistent, the
+   matcher can require the first word, which tells a bagel from a soft pretzel topped with
+   cheese.
 
 ## Dataset notes
 
