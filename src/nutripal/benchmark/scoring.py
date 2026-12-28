@@ -71,6 +71,7 @@ def pass1_without_notes(pass1: Pass1Output) -> Pass2Output:
             name=item.name,
             state=item.state,
             db_query=item.db_query,
+            brand=item.brand,
             portion=item.portion,
             recognition_confidence=item.recognition_confidence,
             portion_confidence=item.portion_confidence,

@@ -28,6 +28,7 @@ class Pass2Item(BaseModel):
     name: str
     state: str | None = None
     db_query: str
+    brand: str | None = Field(default=None, description="From the photo, or named in a note.")
     portion: Portion
     recognition_confidence: float = Field(ge=0, le=1)
     portion_confidence: float = Field(ge=0, le=1)
@@ -43,6 +44,7 @@ class AddedItem(BaseModel):
     id: str | None = None
     name: str
     db_query: str
+    brand: str | None = None
     state: str | None = None
     portion: Portion
     recognition_confidence: float = Field(default=0.0, ge=0, le=1)

@@ -193,6 +193,10 @@ other plate moved:
 To A/B against the current prompt on the same plates. None of this should be fitted to
 Nutrition5k's fixed camera and plates, which users' photos won't share.
 
+_All six are in the Pass 1 prompt since 2026-12-27, along with guidance for several photos
+and a `brand` field (see `docs/photo_subagent_prompts.md`). Not measured yet: the next run
+compares them with the pilot's prompt (`--prompt pilot`)._
+
 1. **Stop the schema example from setting the defaults.** Its one item (confidence 0.5, range
    -21%/+32%) is what most outputs resemble. Show two contrasting items instead, e.g. a
    countable item at 0.9 with a ±10% range and a loose heap at 0.4 with a ±60% range.

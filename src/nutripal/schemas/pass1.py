@@ -29,7 +29,12 @@ class Pass1Item(BaseModel):
     id: str
     name: str
     state: str = Field(description="Preparation: raw, grilled, fried, ... (drives DB density).")
-    db_query: str = Field(description="Short, DB-friendly search query.")
+    db_query: str = Field(
+        description="Database search query, main food first: 'bagel, cheese topped'."
+    )
+    brand: str | None = Field(
+        default=None, description="Brand legible on packaging or a logo; null if none is."
+    )
     portion: Portion
     recognition_confidence: float = Field(ge=0, le=1)
     portion_confidence: float = Field(ge=0, le=1)
