@@ -56,10 +56,21 @@ also says how much of the true weight the pairs cover.
 
 - `fetch` copies the metadata (~2.5 MB) and one photo per plate (~0.42 MB each) from Google's
   public bucket into `~/data/nutrition5k` (`--data-dir`). Keep the data outside the repo.
-- `run` calls Claude for Pass 1 (billed: about 2-2.5 cents a plate on `claude-opus-5-5`) and
-  stops before passing `--budget` (default $1). USDA lookups are free and cached.
-- Pass 1 results are saved under a fingerprint of the model, prompts and schema, and reused
-  while those stay the same: a bigger `--limit` only pays for the new plates.
+- `run` sends Pass 1 to Claude through the Message Batches API, at half the list price: about
+  1.5-2 cents a plate on `claude-opus-5-5`. It won't submit more plates than `--budget` (default
+  $1) covers. USDA lookups are free and cached.
+- A batch usually finishes within an hour, always within 24 hours. `run` waits and then scores
+  (`--wait-minutes` stops waiting sooner). Interrupting is safe: the batch is recorded as soon as
+  it is submitted, and the same command collects it later without paying again.
+- Refusals and failed requests aren't saved, so the next run submits them again. Batches can't
+  use the refusal fallback; `--no-batch` calls the API one plate at a time at full price,
+  where a refusal falls back to another model.
+- Pass 1 results are saved under a fingerprint of everything Pass 1 is sent (model, effort,
+  prompts, schema, photo labels) and reused while it stays the same: a bigger `--limit` only
+  pays for the new plates. Batched and one-at-a-time results share the same store.
+- `--prompt pilot` sends Pass 1 exactly as the pilot did (frozen in
+  `src/nutripal/benchmark/pilot_prompt.py`) and reuses the pilot's saved results. Comparing the
+  current prompt with the pilot's prompt therefore only pays for plates the pilot didn't run.
 - Each run writes `report.md`, `summary.json`, `scores.jsonl` and `predictions.csv` to
   `.cache/benchmarks/nutrition5k/runs/<timestamp>/` (gitignored).
 
@@ -92,11 +103,11 @@ Nutrition5k has no side photos, only side videos, so the harness makes photos fr
 ```
 
 ```bash
-.venv/bin/python scripts/benchmark_nutrition5k.py run --limit 100 --plates-with-side A,C --budget 3
+.venv/bin/python scripts/benchmark_nutrition5k.py run --limit 100 --plates-with-side A,C --budget 2
 ```
 
 ```bash
-.venv/bin/python scripts/benchmark_nutrition5k.py run --limit 100 --side A,C --budget 3.5
+.venv/bin/python scripts/benchmark_nutrition5k.py run --limit 100 --side A,C --budget 2.5
 ```
 
 ```bash
@@ -109,6 +120,17 @@ test. The report is saved under `.cache/benchmarks/nutrition5k/comparisons/`.
 
 One caveat: rig cameras frame every plate the same way, from known heights, which handheld
 phone photos won't. Read the result as what a well-taken side photo can add.
+
+To see what the revised prompt changed, run the pilot's prompt on the same plates and compare
+it with the overhead-only run:
+
+```bash
+.venv/bin/python scripts/benchmark_nutrition5k.py run --limit 100 --plates-with-side A,C --prompt pilot --budget 1.5
+```
+
+```bash
+.venv/bin/python scripts/benchmark_nutrition5k.py compare <pilot-prompt run> <overhead run>
+```
 
 ## Pilot results (2026-12-12)
 

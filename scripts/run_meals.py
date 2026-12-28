@@ -39,7 +39,8 @@ from typing import Any
 
 from nutripal import analyze_meal
 from nutripal.config import Settings, get_settings
-from nutripal.model import make_client
+from nutripal.model import make_client, pricing
+from nutripal.model.pricing import Tokens
 from nutripal.nutrition import default_db_and_cache
 from nutripal.schemas import GateThresholds
 
@@ -55,16 +56,6 @@ MAX_VISUAL_TOKENS = 4784
 MAX_BYTES = 3_750_000  # re-encode anything bigger: base64 adds a third; the API caps images at 5 MB
 
 # List prices in USD per million tokens (input, output) as of 2026-11; update when they change.
-PRICES = {
-    "claude-opus-5-5": (4.00, 20.00),
-    "claude-opus-5": (5.00, 25.00),
-    "claude-sonnet-5-5": (2.00, 10.00),
-    "claude-sonnet-5": (2.00, 10.00),
-    "claude-haiku-5-5": (0.10, 0.50),
-    "claude-haiku-4-5": (1.00, 5.00),
-}
-
-
 # --- finding meals ------------------------------------------------------------
 
 
@@ -164,6 +155,8 @@ class Call:
     output_tokens: int
     seconds: float
     text: str
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
 
 
 class _Recorder:
@@ -176,15 +169,18 @@ class _Recorder:
     def create(self, **kwargs: Any) -> Any:
         start = time.perf_counter()
         response = self._endpoint.create(**kwargs)
+        tokens = Tokens.of(response.usage)
         self._calls.append(
             Call(
                 model=kwargs["model"],
                 served_by=response.model,
                 stop_reason=response.stop_reason,
-                input_tokens=response.usage.input_tokens,
-                output_tokens=response.usage.output_tokens,
+                input_tokens=tokens.input,
+                output_tokens=tokens.output,
                 seconds=round(time.perf_counter() - start, 1),
                 text="".join(b.text for b in response.content if b.type == "text"),
+                cache_write_tokens=tokens.cache_write_5m + tokens.cache_write_1h,
+                cache_read_tokens=tokens.cache_read,
             )
         )
         return response
@@ -203,10 +199,16 @@ def cost_usd(calls: list[Call]) -> float | None:
     """Estimated cost at list prices; None if any model's price is unknown."""
     total = 0.0
     for call in calls:
-        price = PRICES.get(call.served_by)
-        if price is None:
+        tokens = Tokens(
+            input=call.input_tokens,
+            output=call.output_tokens,
+            cache_write_5m=call.cache_write_tokens,  # these runs only ever write 5-minute caches
+            cache_read=call.cache_read_tokens,
+        )
+        cost = pricing.cost_usd(call.served_by, tokens)
+        if cost is None:
             return None
-        total += (call.input_tokens * price[0] + call.output_tokens * price[1]) / 1_000_000
+        total += cost
     return total
 
 
