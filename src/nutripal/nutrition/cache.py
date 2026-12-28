@@ -17,7 +17,8 @@ from .types import ResolvedFood
 # Files from before versioning read as 0, SQLite's default.
 # 2: entries named after a "with" part or a compound's modifier are cut
 # 3: brands searched in FDC's Branded data, the brand in the key, misses cached
-CACHE_VERSION = 3
+# 4: entries that don't name a USDA-order query's first word up front are cut
+CACHE_VERSION = 4
 _KEY_SEP = "\x1f"  # ASCII unit separator - cannot collide with spaces in queries/states
 _MEMORY = ":memory:"
 

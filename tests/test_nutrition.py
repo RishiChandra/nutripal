@@ -27,6 +27,7 @@ from nutripal.nutrition import (
     scale_item,
 )
 from nutripal.nutrition.client import DEFAULT_DATA_TYPES, is_brand, per_100g
+from nutripal.nutrition.matching import relevance
 from nutripal.nutrition.types import FoodHit
 from nutripal.schemas import Pass2Output, Portion
 
@@ -351,6 +352,58 @@ def test_usda_client_counts_common_names():
         ]
     )
     assert db.search("spaghetti", prep="boiled").fdc_id == 2
+
+
+def test_usda_client_cuts_entries_that_dont_name_the_first_word():
+    pool = [
+        _food(1, "Pretzels, soft, from frozen, topped with cheese", nutrients={"208": 340}),
+        _food(2, "Bagel", nutrients={"208": 264}),
+    ]
+    hit = _usda(pool).search("bagel, cheese topped", prep="baked")
+    assert hit.fdc_id == 2
+    assert hit.score == round(match_score("bagel, cheese topped", "Bagel", prep="baked"), 3)
+    # In English order the first word may be a modifier, so the rule stays out of it.
+    assert _usda(pool).search("cheese topped bagel", prep="baked").fdc_id == 1
+
+
+def test_usda_client_skips_the_first_word_rule_when_no_entry_names_it():
+    pool = [
+        _food(1, "Beverages, carbonated, cola, regular", nutrients={"208": 37}),
+        _food(2, "Soft drink, cola", nutrients={"208": 42}),
+    ]
+    plain = max(pool, key=lambda f: relevance("soda, cola", f["description"]))
+    assert _usda(pool).search("soda, cola").fdc_id == plain["fdcId"]
+
+
+def test_usda_client_retries_brief_outages_but_not_client_errors():
+    answers = [httpx.Response(503), httpx.Response(429), None, httpx.Response(200, json={
+        "foods": [_food(1, "Oil, olive, salad or cooking", nutrients=OIL_NUTRIENTS)]
+    })]
+    pauses = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        answer = answers.pop(0)
+        if answer is None:
+            raise httpx.ConnectError("connection reset", request=request)
+        return answer
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    db = USDAFoodDataCentral("k", client=client, retry_delays=(1, 3, 9), sleep=pauses.append)
+    assert db.search("olive oil").fdc_id == 1
+    assert pauses == [1, 3, 9]
+
+    def always(status):
+        client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(status)))
+        return USDAFoodDataCentral("k", client=client, retry_delays=(1, 3), sleep=pauses.append)
+
+    pauses.clear()
+    with pytest.raises(httpx.HTTPStatusError):
+        always(503).search("olive oil")  # gives up after the last pause
+    assert pauses == [1, 3]
+    pauses.clear()
+    with pytest.raises(httpx.HTTPStatusError):
+        always(403).search("olive oil")  # a bad key won't get better
+    assert pauses == []
 
 
 def test_usda_client_returns_none_without_a_usable_match():

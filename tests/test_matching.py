@@ -1,7 +1,9 @@
 """Tests for the DB match score, using real FoodData Central descriptions. No network."""
 from __future__ import annotations
 
-from nutripal.nutrition.matching import match_score, relevance
+import pytest
+
+from nutripal.nutrition.matching import leading_food, match_score, names_food_first, relevance
 
 
 def best(query: str, descriptions: list[str], prep: str | None = None) -> str:
@@ -142,3 +144,43 @@ def test_an_entry_for_a_compound_modifier_is_a_different_food():
 def test_no_overlap_or_empty_query_scores_zero():
     assert match_score("olive oil", "Granola bar") == 0.0
     assert match_score("", "Olive oil") == 0.0
+
+
+# --- the first-word rule ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("query", "food"),
+    [
+        ("bagel, cheese topped", "bagel"),
+        ("tomatoes, cherry", "tomato"),  # stemmed
+        ("banana", "banana"),  # a single word is in any order
+        ("salad, caesar, with dressing", "salad"),
+        ("slice, pizza, pepperoni", "pizza"),  # a shape is never the food
+        ("cheese bagel", None),  # English order: the first word may be a modifier
+        ("cherry tomatoes", None),
+        ("caesar salad with dressing", None),  # "with" before any comma
+        ("", None),
+    ],
+)
+def test_leading_food_reads_only_queries_in_usda_order(query, food):
+    assert leading_food(query) == food
+
+
+@pytest.mark.parametrize(
+    ("description", "food", "synonyms", "named"),
+    [
+        ("Bagel, with raisins", "bagel", "", True),
+        ("Nuts, almonds, whole, raw", "almond", "", True),  # after a category
+        ("Beverages, coffee, brewed", "coffee", "", True),
+        ("Olive oil", "oil", "", True),  # anywhere in the first phrase
+        ("Pasta, cooked, enriched", "spaghetti", "macaroni product, spaghetti", True),
+        ("Pretzels, soft, from frozen, topped with cheese", "bagel", "", False),
+        ("Spaghetti with tomato sauce", "tomato", "", False),  # the "with" part
+        ("Cherries, sweet, raw", "tomato", "", False),
+        ("Ice cream, coffee, light", "cream", "", True),
+        ("Bread, white, toasted, banana nut", "banana", "", False),  # third phrase
+    ],
+)
+def test_names_food_first(description, food, synonyms, named):
+    assert names_food_first(description, food, common_names=synonyms) is named

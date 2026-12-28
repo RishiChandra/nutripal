@@ -21,6 +21,11 @@ It is token overlap, adjusted for how USDA describes foods
   ("Salad dressing, caesar dressing" is a dressing). An entry for the query's "with" part
   ("caesar salad with dressing"), or for the first noun of a plural compound whose second noun
   it lacks ("Cherries, raw" for "cherry tomatoes"), is a different food: its score is cut hard.
+- the first word: Pass 1 writes ``db_query`` in USDA order too ("bagel, cheese topped"), so its
+  first word is the food. :func:`leading_food` reads it and :func:`names_food_first` checks an
+  entry for it; the client cuts entries that fail ("Pretzels, soft, topped with cheese"), but
+  only when another entry in the same results passes. That rule needs the whole result list,
+  so it lives in the client, not in :func:`relevance`.
 
 Everything here is pure string work: no I/O, no model, no nutrient values.
 """
@@ -37,6 +42,7 @@ UNREQUESTED_FAT = 0.75  # fried/breaded/battered when the query didn't say so
 UNREQUESTED_BRAND = 0.9  # e.g. "APPLEBEE'S, french fries" for "french fries"
 ACCOMPANIMENT = 0.4  # the "with" part: "Salad dressing" for "caesar salad with dressing"
 COMPOUND_MODIFIER = 0.4  # the modifier: "Cherries, raw" for "cherry tomatoes"
+FIRST_WORD_MISMATCH = 0.5  # "Pretzels, soft, topped with cheese" for "bagel, cheese topped"
 
 _STOPWORDS = frozenset(
     {"a", "an", "and", "or", "of", "the", "with", "in", "on", "to", "for", "from", "as", "by",
@@ -163,6 +169,38 @@ def brand_words(brand: str | None) -> set[str]:
 def _brands(description: str) -> set[str]:
     names = (re.sub(r"'s$", "", name, flags=re.IGNORECASE) for name in _BRAND.findall(description))
     return {word for name in names if name not in _NOT_BRANDS for word in _words(name)}
+
+
+def leading_food(query: str) -> str | None:
+    """The food a ``db_query`` in USDA order names first: "bagel, cheese topped" -> "bagel".
+
+    None unless the query is in that order: a comma before any "with", or a single word. In
+    English order ("cheese bagel", "cherry tomatoes") the first word is often a modifier.
+    """
+    text = (query or "").lower()
+    comma, accompaniment = text.find(","), _WITH.search(text)
+    in_order = comma != -1 and (accompaniment is None or comma < accompaniment.start())
+    if not in_order and len(_words(text)) != 1:
+        return None
+    for phrase in _WITH.split(text, maxsplit=1)[0].split(","):
+        names = [w for w in _words(phrase) if w not in SHAPES]  # "slice, pizza" is a pizza
+        if names:
+            return names[0]
+    return None
+
+
+def names_food_first(
+    description: str, food: str, *, common_names: str = "", additional_descriptions: str = ""
+) -> bool:
+    """Does an entry name ``food`` up front? In its first phrase, in the phrase after a category
+    ("Beverages, coffee", "Nuts, almonds"), or as one of its FDC synonyms ("spaghetti" for
+    "Pasta, cooked"). The part after "with" doesn't count: "Spaghetti with tomato sauce" is
+    not a tomato.
+    """
+    leading = description.lower().split(",", 2)[:2]
+    if any(food in _words(_WITH.split(phrase, maxsplit=1)[0]) for phrase in leading):
+        return True
+    return any(food in phrase for phrase in _phrases(f"{common_names};{additional_descriptions}"))
 
 
 def relevance(

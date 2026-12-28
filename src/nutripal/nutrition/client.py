@@ -25,12 +25,13 @@ so it can't leak into logs or error messages.
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable
 from typing import Any
 
 import httpx
 
-from .matching import relevance
+from .matching import FIRST_WORD_MISMATCH, leading_food, names_food_first, relevance
 from .types import FoodHit
 
 FDC_SEARCH_URL = "https://api.nal.usda.gov/fdc/v1/foods/search"
@@ -50,6 +51,9 @@ DEFAULT_DATA_TYPES = ["Foundation", "SR Legacy", "Survey (FNDDS)"]
 BRANDED_DATA_TYPES = ["Branded"]
 DEFAULT_PAGE_SIZE = 50
 MIN_BRANDED_SCORE = 0.5  # below this, the generic entry may name the food better
+# FDC sometimes answers 503 for a moment. Try again after these pauses (seconds); 429 and other
+# 5xx answers and dropped connections too. Anything else (400, a bad key) fails at once.
+RETRY_DELAYS = (1.0, 3.0, 9.0)
 
 _POSSESSIVE = re.compile(r"['\u2019]s\b", re.IGNORECASE)
 _NOT_ALNUM = re.compile(r"[^a-z0-9]+")
@@ -98,11 +102,15 @@ class USDAFoodDataCentral:
         timeout: float = 10.0,
         data_types: list[str] | None = None,
         page_size: int = DEFAULT_PAGE_SIZE,
+        retry_delays: tuple[float, ...] = RETRY_DELAYS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._api_key = api_key
         self._client = client or httpx.Client(timeout=timeout)
         self._data_types = data_types or list(DEFAULT_DATA_TYPES)
         self._page_size = page_size
+        self._retry_delays = retry_delays
+        self._sleep = sleep
 
     def search(
         self, query: str, *, prep: str | None = None, brand: str | None = None
@@ -122,17 +130,36 @@ class USDAFoodDataCentral:
         return branded
 
     def _generic(self, query: str, prep: str | None) -> FoodHit | None:
-        foods = self._fetch(query, self._data_types)
-        return self._best(
-            foods,
-            lambda food: relevance(
+        foods = [food for food in self._fetch(query, self._data_types) if "kcal" in per_100g(food)]
+        # The first-word rule (see matching): cut entries that don't name the query's food up
+        # front, unless none of the results does - then the query's first word isn't how USDA
+        # names this food, and the rule has nothing to go on.
+        lead = leading_food(query)
+        misnamed: set[int] = set()
+        if lead is not None:
+            names = [
+                names_food_first(
+                    food.get("description", ""),
+                    lead,
+                    common_names=food.get("commonNames") or "",
+                    additional_descriptions=food.get("additionalDescriptions") or "",
+                )
+                for food in foods
+            ]
+            if any(names):
+                misnamed = {id(food) for food, named in zip(foods, names, strict=True) if not named}
+
+        def score(food: dict[str, Any]) -> float:
+            value = relevance(
                 query,
                 food.get("description", ""),
                 prep=prep,
                 common_names=food.get("commonNames") or "",
                 additional_descriptions=food.get("additionalDescriptions") or "",
-            ),
-        )
+            )
+            return value * FIRST_WORD_MISMATCH if id(food) in misnamed else value
+
+        return self._best(foods, score)
 
     def _branded(self, query: str, prep: str | None, brand: str) -> FoodHit | None:
         foods = [food for food in self._fetch(f"{brand} {query}", BRANDED_DATA_TYPES)
@@ -148,13 +175,22 @@ class USDAFoodDataCentral:
         return self._best(foods, score)
 
     def _fetch(self, query: str, data_types: list[str]) -> list[dict[str, Any]]:
-        response = self._client.post(
-            FDC_SEARCH_URL,
-            headers={"X-Api-Key": self._api_key},
-            json={"query": query, "dataType": data_types, "pageSize": self._page_size},
-        )
-        response.raise_for_status()
-        return response.json().get("foods", [])
+        body = {"query": query, "dataType": data_types, "pageSize": self._page_size}
+        for delay in (*self._retry_delays, None):
+            try:
+                response = self._client.post(
+                    FDC_SEARCH_URL, headers={"X-Api-Key": self._api_key}, json=body
+                )
+            except httpx.TransportError:
+                if delay is None:
+                    raise
+            else:
+                transient = response.status_code == 429 or response.status_code >= 500
+                if not transient or delay is None:
+                    response.raise_for_status()
+                    return response.json().get("foods", [])
+            self._sleep(delay)
+        raise AssertionError("unreachable")
 
     @staticmethod
     def _best(

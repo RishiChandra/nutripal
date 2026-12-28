@@ -194,7 +194,9 @@ To A/B against the current prompt on the same plates. None of this should be fit
 Nutrition5k's fixed camera and plates, which users' photos won't share.
 
 _All six are in the Pass 1 prompt since 2026-12-27, along with guidance for several photos
-and a `brand` field (see `docs/photo_subagent_prompts.md`). Not measured yet: the next run
+and a `brand` field (see `docs/photo_subagent_prompts.md`). For suggestion 6 the matcher now
+requires the first word of a query in USDA order: "bagel, cheese topped" matches *Bagel*, not
+the soft pretzel, and "tomatoes, cherry" matches tomatoes. Not measured yet: the next run
 compares them with the pilot's prompt (`--prompt pilot`)._
 
 1. **Stop the schema example from setting the defaults.** Its one item (confidence 0.5, range
