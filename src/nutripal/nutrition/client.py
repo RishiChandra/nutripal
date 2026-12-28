@@ -11,7 +11,9 @@ becomes ``match_confidence``. Candidates without a usable calorie value are skip
 without kcal would silently count as zero calories.
 
 - Generic search (every item): the generic data types - Foundation, SR Legacy, and FNDDS, the
-  survey database of foods as eaten.
+  survey database of foods as eaten. Two rules look at all the results at once: entries that
+  don't name the query's food up front, and special versions nobody asked for (a chain's own
+  dish, baby food), are cut, but only when some other entry in the results passes that test.
 - Branded search (only items with a ``brand``): FDC's Branded data, products as labeled. Only
   products of that brand compete. Their names are terse ("COCA-COLA, COLA"), so a USDA-style
   query ("soft drink, cola") may cover them only in part; when no product scores at least
@@ -31,7 +33,14 @@ from typing import Any
 
 import httpx
 
-from .matching import FIRST_WORD_MISMATCH, leading_food, names_food_first, relevance
+from .matching import (
+    FIRST_WORD_MISMATCH,
+    SPECIAL_VERSION,
+    leading_food,
+    names_food_first,
+    relevance,
+    special_version,
+)
 from .types import FoodHit
 
 FDC_SEARCH_URL = "https://api.nal.usda.gov/fdc/v1/foods/search"
@@ -124,12 +133,12 @@ class USDAFoodDataCentral:
         branded = self._branded(query, prep, brand)
         if branded is not None and branded.score >= MIN_BRANDED_SCORE:
             return branded
-        generic = self._generic(query, prep)
+        generic = self._generic(query, prep, brand)  # SR Legacy lists some chains' own dishes
         if branded is None or (generic is not None and generic.score >= branded.score):
             return generic
         return branded
 
-    def _generic(self, query: str, prep: str | None) -> FoodHit | None:
+    def _generic(self, query: str, prep: str | None, brand: str | None = None) -> FoodHit | None:
         foods = [food for food in self._fetch(query, self._data_types) if "kcal" in per_100g(food)]
         # The first-word rule (see matching): cut entries that don't name the query's food up
         # front, unless none of the results does - then the query's first word isn't how USDA
@@ -148,16 +157,27 @@ class USDAFoodDataCentral:
             ]
             if any(names):
                 misnamed = {id(food) for food, named in zip(foods, names, strict=True) if not named}
+        # A chain's own dish or baby food that nobody asked for is cut, unless every result is
+        # one: then there is no plain entry to prefer.
+        specials = [special_version(query, f.get("description", ""), brand=brand) for f in foods]
+        special: set[int] = set()
+        if not all(specials):
+            special = {id(food) for food, odd in zip(foods, specials, strict=True) if odd}
 
         def score(food: dict[str, Any]) -> float:
             value = relevance(
                 query,
                 food.get("description", ""),
                 prep=prep,
+                brand=brand,
                 common_names=food.get("commonNames") or "",
                 additional_descriptions=food.get("additionalDescriptions") or "",
             )
-            return value * FIRST_WORD_MISMATCH if id(food) in misnamed else value
+            if id(food) in misnamed:
+                value *= FIRST_WORD_MISMATCH
+            if id(food) in special:
+                value *= SPECIAL_VERSION
+            return value
 
         return self._best(foods, score)
 

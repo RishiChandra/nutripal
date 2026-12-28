@@ -3,7 +3,13 @@ from __future__ import annotations
 
 import pytest
 
-from nutripal.nutrition.matching import leading_food, match_score, names_food_first, relevance
+from nutripal.nutrition.matching import (
+    leading_food,
+    match_score,
+    names_food_first,
+    relevance,
+    special_version,
+)
 
 
 def best(query: str, descriptions: list[str], prep: str | None = None) -> str:
@@ -99,6 +105,8 @@ def test_unrequested_brands_are_penalized():
     assert best("french fries", candidates, prep="fried") == "Potato, french fries, NFS"
     assert match_score("mcdonalds french fries", "McDONALD'S, french fries") == 1.0
     assert match_score("butter", "Butter, USDA's commodity") > 0.9  # USDA is not a brand
+    bbq = "Chicken, broiler, rotisserie, BBQ, wing, meat and skin"  # nor is BBQ
+    assert relevance("chicken wing", bbq) == relevance("chicken wing", bbq.lower())
 
 
 def test_shape_words_are_ignored():
@@ -139,6 +147,47 @@ def test_an_entry_for_a_compound_modifier_is_a_different_food():
     assert match_score("chicken and potatoes", "Chicken, roasted") == relevance(
         "chicken potato", "Chicken, roasted"
     )
+
+
+def test_an_entry_for_part_of_the_food_is_a_different_food():
+    # FNDDS's "Topping from cheese pizza" beat every pizza at 0.8: it has both query words
+    # and only one extra, while real pizzas also name their crust.
+    pizza = ["Topping from cheese pizza", "Pizza, cheese, stuffed crust"]
+    assert best("pizza, cheese", pizza, prep="baked") == pizza[1]
+    assert best("cheese pizza", pizza, prep="baked") == pizza[1]  # in either word order
+    assert match_score("pizza, cheese", pizza[0], prep="baked") < 0.5
+    # Asked for the part itself, it is the right entry.
+    assert best("pizza topping", pizza) == pizza[0]
+    # "from" in a later phrase only says how the food was made.
+    assert relevance("orange juice", "Orange juice, from concentrate") == relevance(
+        "orange juice", "Orange juice, concentrate"
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "description", "brand", "special"),
+    [
+        ("steak, sirloin, grilled", "CRACKER BARREL, grilled sirloin steak", None, True),
+        ("steak, sirloin", "T.G.I. FRIDAY'S, classic sirloin steak (10 oz)", None, True),
+        ("pizza, pepperoni", 'PIZZA HUT 12" Pepperoni Pizza, Pan Crust', None, True),
+        ("pizza, pepperoni", 'PIZZA HUT 12" Pepperoni Pizza, Pan Crust', "Pizza Hut", False),
+        ("chicken mcnuggets", "McDONALD'S, Chicken McNUGGETS", None, False),  # its product
+        # The food first, the brand after: kefir that one brand makes, not a chain's recipe.
+        ("kefir, strawberry", "Kefir, lowfat, strawberry, LIFEWAY", None, False),
+        ("yogurt, greek, plain", "Yogurt, Greek, 2% fat, mango, CHOBANI", None, False),
+        ("orange juice", "Babyfood, juice, orange", None, True),
+        ("juice, grape", "Baby Toddler juice, grape", None, True),
+        ("formula", "Infant formula, NFS", None, True),
+        ("babyfood, applesauce", "Babyfood, fruit, applesauce, strained", None, False),  # asked
+        ("baby food, applesauce", "Babyfood, fruit, applesauce, strained", None, False),
+        ("steak, sirloin", "APPLEBEE'S, 9 oz house sirloin steak", "Applebee's", False),
+        ("spinach, raw", "Spinach, baby", None, False),  # baby spinach is ordinary spinach
+        ("pancakes", "Pancakes, NFS", None, False),
+        ("butter", "USDA Commodity, butter", None, False),
+    ],
+)
+def test_special_version(query, description, brand, special):
+    assert special_version(query, description, brand=brand) is special
 
 
 def test_no_overlap_or_empty_query_scores_zero():

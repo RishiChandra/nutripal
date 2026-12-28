@@ -420,6 +420,59 @@ def test_usda_client_skips_the_first_word_rule_when_no_entry_names_it():
     assert _usda(pool).search("soda, cola").fdc_id == plain["fdcId"]
 
 
+def test_usda_client_prefers_a_plain_entry_to_a_chains_recipe_or_baby_food():
+    # Live FDC results from 2026-12-27: Cracker Barrel's steak (0.60) beat the generic sirloin
+    # (0.53), and baby food tied plain orange juice at 0.80 and won on FDC's order.
+    steak = [
+        _food(1, "CRACKER BARREL, grilled sirloin steak", nutrients={"208": 203}),
+        _food(2, "Beef, steak, sirloin, NS as to fat eaten", data_type="Survey (FNDDS)",
+              nutrients={"208": 239}),
+    ]
+    hit = _usda(steak).search("steak, sirloin, grilled", prep="grilled")
+    assert hit.fdc_id == 2
+    assert hit.score == round(
+        match_score("steak, sirloin, grilled", steak[1]["description"], prep="grilled"), 3
+    )
+    juice = [
+        _food(1, "Babyfood, juice, orange", nutrients={"208": 45}),
+        _food(2, "Orange juice, 100%, NFS", data_type="Survey (FNDDS)", nutrients={"208": 47}),
+    ]
+    assert _usda(juice).search("orange juice").fdc_id == 2
+    assert _usda(juice).search("juice, orange").fdc_id == 2
+
+
+def test_usda_client_keeps_special_versions_when_nothing_plain_competes():
+    pool = [
+        _food(1, "DENNY'S, top sirloin steak", nutrients={"208": 182}),
+        _food(2, "CRACKER BARREL, grilled sirloin steak", nutrients={"208": 203}),
+    ]
+    hit = _usda(pool).search("steak, sirloin, grilled", prep="grilled")
+    assert hit.fdc_id == 2
+    assert hit.score == round(
+        match_score("steak, sirloin, grilled", pool[1]["description"], prep="grilled"), 3
+    )
+
+
+def test_usda_client_counts_the_items_brand_in_the_generic_search():
+    # With no good Branded entry the search falls back to the generic data, where SR Legacy
+    # keeps some chains' own dishes. The item's own chain is asked for there too.
+    db = _usda_by_data_type(
+        branded=[],
+        generic=[
+            _food(1, "McDONALD'S, french fries", nutrients={"208": 323}),
+            _food(2, "Potato, french fries, NFS", data_type="Survey (FNDDS)",
+                  nutrients={"208": 312}),
+        ],
+    )
+    hit = db.search("french fries", prep="fried", brand="McDonald's")
+    assert hit.fdc_id == 1
+    assert hit.score == round(
+        match_score("french fries", "McDONALD'S, french fries", prep="fried", brand="McDonald's"),
+        3,
+    )
+    assert db.search("french fries", prep="fried").fdc_id == 2
+
+
 def test_usda_client_retries_brief_outages_but_not_client_errors():
     answers = [httpx.Response(503), httpx.Response(429), None, httpx.Response(200, json={
         "foods": [_food(1, "Oil, olive, salad or cooking", nutrients=OIL_NUTRIENTS)]

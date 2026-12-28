@@ -18,7 +18,8 @@ from .types import ResolvedFood
 # 2: entries named after a "with" part or a compound's modifier are cut
 # 3: brands searched in FDC's Branded data, the brand in the key, misses cached
 # 4: entries that don't name a USDA-order query's first word up front are cut
-CACHE_VERSION = 4
+# 5: parts of a food, chains' own dishes and baby food nobody asked for are cut
+CACHE_VERSION = 5
 _KEY_SEP = "\x1f"  # ASCII unit separator - cannot collide with spaces in queries/states
 _MEMORY = ":memory:"
 
