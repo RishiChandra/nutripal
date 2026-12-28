@@ -51,7 +51,7 @@ class FakeDB:
         "chicken": {"kcal": 165.0, "protein": 31.0, "carb": 0.0, "fat": 3.6},
     }
 
-    def search(self, query, *, prep=None):
+    def search(self, query, *, prep=None, brand=None):
         for key, per_100g in self.PER_100G.items():
             if key in query:
                 return FoodHit(fdc_id=key, description=key, per_100g=per_100g, score=1.0)

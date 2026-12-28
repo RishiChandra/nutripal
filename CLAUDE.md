@@ -29,8 +29,9 @@ Photos (primary) -> Pass 1 Blind vision -> [code] resolve+enrich -> Pass 2 Recon
   validate / adjust confidence (agree -> raise + tighten; conflict -> lower, don't overwrite;
   unseen detail like cooking oil -> add).
 - **Macros come from a nutrition DB, never the model.** The model emits `db_query` + grams;
-  deterministic code looks up USDA FoodData Central (Nutritionix/Edamam for branded) and does
-  all arithmetic. This kills macro hallucination.
+  deterministic code looks up USDA FoodData Central (its Branded data for packaged foods with a
+  legible brand; Nutritionix/Edamam for restaurant items later) and does all arithmetic. This
+  kills macro hallucination.
 - **Uncertainty is expressed two ways:** a 0-1 confidence AND a `grams_low/high` range.
 - **The clarification gate ranks by calorie SWING, not share of total.**
   `kcal_swing = (grams_high - grams_low) * kcal_per_g`. This captures portion uncertainty x

@@ -21,6 +21,10 @@ class DbMatch(BaseModel):
     match_confidence: float = Field(
         ge=0, le=1, description="How well db_query matched the DB entry."
     )
+    data_type: str | None = Field(
+        default=None, description="The entry's data set, e.g. 'SR Legacy' or 'Branded'."
+    )
+    brand: str | None = Field(default=None, description="A branded product's brand or owner.")
 
 
 class ScaledItem(BaseModel):

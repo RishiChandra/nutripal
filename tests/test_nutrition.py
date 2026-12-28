@@ -26,7 +26,7 @@ from nutripal.nutrition import (
     resolve_food,
     scale_item,
 )
-from nutripal.nutrition.client import DEFAULT_DATA_TYPES, per_100g
+from nutripal.nutrition.client import DEFAULT_DATA_TYPES, is_brand, per_100g
 from nutripal.nutrition.types import FoodHit
 from nutripal.schemas import Pass2Output, Portion
 
@@ -56,10 +56,12 @@ class FakeDB:
 
     def __init__(self, table: dict[str, FoodHit]):
         self.table = table
-        self.calls: list[tuple[str, str | None]] = []
+        self.calls: list[tuple[str, str | None, str | None]] = []
 
-    def search(self, query: str, *, prep: str | None = None) -> FoodHit | None:
-        self.calls.append((query, prep))
+    def search(
+        self, query: str, *, prep: str | None = None, brand: str | None = None
+    ) -> FoodHit | None:
+        self.calls.append((query, prep, brand))
         q = query.lower()
         for needle, hit in self.table.items():
             if needle in q:
@@ -106,7 +108,7 @@ def test_resolve_converts_per_100g_to_per_gram():
     assert resolved.per_g["protein"] == pytest.approx(0.31)
     assert resolved.kcal_per_g == pytest.approx(1.65)
     assert resolved.db_match.match_confidence == 0.9
-    assert db.calls == [("chicken breast grilled skinless", "grilled")]
+    assert db.calls == [("chicken breast grilled skinless", "grilled", None)]
 
 
 def test_resolve_miss_returns_zero_density_and_zero_confidence():
@@ -356,6 +358,132 @@ def test_usda_client_returns_none_without_a_usable_match():
     assert _usda([_food(1, "Granola bar", nutrients={"208": 471})]).search("olive oil") is None
     no_energy = _food(1, "Oil, olive, extra virgin", data_type="Foundation")
     assert _usda([no_energy]).search("olive oil") is None
+
+
+def _usda_by_data_type(branded, generic, requests=None):
+    """FDC mock that answers branded and generic searches from separate pools."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if requests is not None:
+            requests.append(body)
+        foods = branded if body["dataType"] == ["Branded"] else generic
+        return httpx.Response(200, json={"foods": foods})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    return USDAFoodDataCentral("test-key", client=client)
+
+
+YOGURT = {"208": 73, "203": 8.0, "205": 9.3, "204": 0}
+
+
+def test_usda_client_searches_the_brand_first_and_only_that_brand():
+    requests = []
+    db = _usda_by_data_type(
+        branded=[
+            # a perfect name from another brand never competes
+            _food(1, "Greek yogurt, vanilla", data_type="Branded", nutrients=YOGURT,
+                  brandOwner="Fage USA Dairy Industry, Inc."),
+            _food(2, "Chobani Vanilla Blended Non- Fat Greek Yogurt", data_type="Branded",
+                  nutrients=YOGURT, brandName="Chobani", brandOwner=""),
+        ],
+        generic=[_food(3, "Yogurt, Greek, vanilla", nutrients={"208": 95})],
+        requests=requests,
+    )
+    hit = db.search("yogurt, greek, vanilla", brand="Chobani")
+
+    assert hit.fdc_id == 2
+    assert (hit.data_type, hit.brand) == ("Branded", "Chobani")
+    assert hit.score >= 0.5
+    assert requests == [  # good enough: the generic search never runs
+        {"query": "Chobani yogurt, greek, vanilla", "dataType": ["Branded"], "pageSize": 50}
+    ]
+
+
+def test_usda_client_falls_back_to_generic_when_the_brand_matches_poorly():
+    requests = []
+    db = _usda_by_data_type(
+        # Branded names are terse: "soft drink" isn't in "COCA-COLA, COLA".
+        branded=[_food(1, "COCA-COLA, COLA", data_type="Branded", nutrients={"208": 39},
+                       brandOwner="Coca-Cola USA Operations", brandName="COCA-COLA")],
+        generic=[_food(2, "Soft drink, cola", data_type="Survey (FNDDS)", nutrients={"208": 37})],
+        requests=requests,
+    )
+    hit = db.search("soft drink, cola", brand="Coca-Cola")
+
+    assert hit.fdc_id == 2  # the generic entry names the food better
+    assert hit.brand is None
+    assert [r["dataType"] for r in requests] == [["Branded"], DEFAULT_DATA_TYPES]
+
+
+def test_usda_client_keeps_a_weak_brand_match_when_generic_is_worse():
+    db = _usda_by_data_type(
+        branded=[_food(1, "CLIF BAR, CHOCOLATE ALMOND FUDGE", data_type="Branded",
+                       nutrients={"208": 382}, brandOwner="Clif Bar and Company")],
+        generic=[_food(2, "Candies, fudge, chocolate", nutrients={"208": 411})],
+    )
+    hit = db.search("energy bar, chocolate chip", brand="Clif")
+    assert hit.fdc_id == 1  # wrong flavor, but closer than fudge candy
+    assert hit.score < 0.5  # low enough for the gate to ask what exactly it was
+
+
+def test_usda_client_does_not_read_capitalized_branded_names_as_unrequested_brands():
+    db = _usda_by_data_type(
+        branded=[_food(1, "DORITOS, TORTILLA CHIPS, NACHO CHEESE, NACHO CHEESE",
+                       data_type="Branded", nutrients={"208": 500}, brandName="DORITOS")],
+        generic=[],
+    )
+    assert db.search("tortilla chips, nacho cheese", brand="Doritos").score == 1.0
+
+
+def test_usda_client_does_not_count_the_products_own_maker_as_extra_words():
+    db = _usda_by_data_type(
+        branded=[
+            _food(1, "Cheerios Almond Oat Crunch Cereal", data_type="Branded",
+                  nutrients={"208": 407}, brandName="Cheerios"),
+            _food(2, "GENERAL MILLS, CHEERIOS, OAT CEREAL", data_type="Branded",
+                  nutrients={"208": 357}, brandName="GENERAL MILLS",
+                  brandOwner="General Mills, Inc."),
+        ],
+        generic=[_food(3, "Cereal, oat bunches", nutrients={"208": 392})],
+    )
+    hit = db.search("cereal, toasted oat", brand="Cheerios")
+    assert hit.fdc_id == 2  # the original, not a flavor; "toasted" is still unmatched
+    assert hit.score == round(2 / 3, 3)
+
+
+def test_is_brand_ignores_case_punctuation_and_possessives():
+    assert is_brand({"brandOwner": "Kellogg Company US"}, "Kellogg's")
+    assert is_brand({"brandOwner": "The Coca-Cola Company-0049000000016"}, "Coca-Cola")
+    assert is_brand({"description": "M&M'S MILK CHOCOLATE CANDIES"}, "M&M's")
+    assert is_brand({"brandName": "Ben & Jerry's"}, "Ben and Jerry's") is False  # "and" != "&"
+    assert not is_brand({"brandOwner": "Danone US, LLC", "description": "Oikos"}, "Chobani")
+    assert not is_brand({"brandOwner": "Anything"}, "!!")
+
+
+def test_resolve_keys_the_cache_on_brand_and_caches_misses():
+    db = FakeDB({"yogurt": CHICKEN})
+    with ResolutionCache(":memory:") as cache:
+        branded = resolve_food("yogurt", None, brand="Chobani", db=db, cache=cache)
+        generic = resolve_food("yogurt", None, db=db, cache=cache)
+        resolve_food("yogurt", None, brand=" Chobani ", db=db, cache=cache)  # same brand
+        resolve_food("unicorn steak", None, db=db, cache=cache)
+        resolve_food("unicorn steak", None, db=db, cache=cache)  # a cached miss
+    assert branded == generic  # the fake ignores brands; only the keys differ
+    assert db.calls == [
+        ("yogurt", None, "Chobani"),
+        ("yogurt", None, None),
+        ("unicorn steak", None, None),
+    ]
+
+
+def test_build_meal_report_passes_each_items_brand():
+    db = FakeDB({"chicken": CHICKEN})
+    pass2 = Pass2Output.model_validate(
+        {"items": [_pass2_item(brand="Tyson")], "added_from_notes": [], "meal_confidence": 0.9}
+    )
+    build_meal_report(pass2, db=db)
+    assert db.calls == [("chicken breast grilled skinless", "grilled", "Tyson")]
 
 
 def test_per_100g_energy_fallbacks():

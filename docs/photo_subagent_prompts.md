@@ -292,9 +292,11 @@ the gate needs. Keep all macro numbers and arithmetic here — the model only ev
 ```python
 # ---- Touchpoint 1: after Pass 1 — resolve each item to the nutrition DB ----
 
-def resolve_food(db_query, state):
-    """USDA FoodData Central primary; Nutritionix / Edamam for branded + restaurant."""
-    hit = nutrition_db.search(db_query, prep=state)        # cache by (db_query, state)
+def resolve_food(db_query, state, brand=None):
+    """USDA FoodData Central: generic foods, plus its Branded data when Pass 1 read a brand
+    off the package (falls back to generic when no product of that brand matches well).
+    Nutritionix / Edamam for restaurant items later."""
+    hit = nutrition_db.search(db_query, prep=state, brand=brand)  # cache by (db_query, state, brand)
     per_100g = hit.nutrients                               # kcal, protein, carb, fat, fiber, ...
     return {
         "fdc_id": hit.id,
@@ -304,7 +306,7 @@ def resolve_food(db_query, state):
     }
 
 def enrich(item):
-    m = resolve_food(item["db_query"], item.get("state"))
+    m = resolve_food(item["db_query"], item.get("state"), item.get("brand"))
     item["db_match"] = {"fdc_id": m["fdc_id"], "description": m["description"],
                         "match_confidence": m["match_confidence"]}
     item["per_g"] = m["per_g"]                             # kcal_per_g = per_g["kcal"]

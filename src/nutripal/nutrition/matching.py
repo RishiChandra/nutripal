@@ -14,7 +14,9 @@ It is token overlap, adjusted for how USDA describes foods
   qualifiers such as "boneless" or "enriched" cost much less.
 - preparation: a raw-vs-cooked mismatch, or frying/breading nobody asked for, cuts the score,
   because those change calories per gram the most. Matching the item's ``state`` adds a little.
-- brands: restaurant and brand names nobody asked for (SR Legacy has many) cut it slightly.
+- brands: restaurant and brand names nobody asked for (SR Legacy has many) cut it slightly. A
+  brand the item was given (read off its package) is asked for: its words are neither extras nor
+  needed for coverage, since ``db_query`` itself leaves the brand out.
 - the food itself: USDA names the food first, so an entry's first phrase says what it is
   ("Salad dressing, caesar dressing" is a dressing). An entry for the query's "with" part
   ("caesar salad with dressing"), or for the first noun of a plural compound whose second noun
@@ -146,6 +148,18 @@ def _phrases(field: str | None) -> list[set[str]]:
     return [words for part in _PHRASE_BREAK.split(field or "") if (words := set(_words(part)))]
 
 
+# Company boilerplate in brand owners: "The Coca-Cola Company" names the same brand as
+# "Coca-Cola".
+_COMPANY = frozenset(
+    {"inc", "incorporated", "llc", "ltd", "co", "corp", "corporation", "company", "the", "usa"}
+)
+
+
+def brand_words(brand: str | None) -> set[str]:
+    """A brand's identifying words: "Ben & Jerry's" -> {"ben", "jerry"}."""
+    return {word for word in _words(brand) if word not in _COMPANY}
+
+
 def _brands(description: str) -> set[str]:
     names = (re.sub(r"'s$", "", name, flags=re.IGNORECASE) for name in _BRAND.findall(description))
     return {word for name in names if name not in _NOT_BRANDS for word in _words(name)}
@@ -156,6 +170,7 @@ def relevance(
     description: str,
     *,
     prep: str | None = None,
+    brand: str | None = None,
     common_names: str = "",
     additional_descriptions: str = "",
 ) -> float:
@@ -167,8 +182,9 @@ def relevance(
         core -= SHAPES  # "salmon fillet" -> salmon, but "half and half" stays whole
     if not core:
         return 0.0
-    asked = core | set(_words(prep))
-    state = asked - core
+    branded = brand_words(brand) - core
+    asked = core | set(_words(prep)) | branded
+    state = asked - core - branded
     entry = _words(description)
     have = set(entry)
 
@@ -223,6 +239,7 @@ def match_score(
     description: str,
     *,
     prep: str | None = None,
+    brand: str | None = None,
     common_names: str = "",
     additional_descriptions: str = "",
 ) -> float:
@@ -233,6 +250,7 @@ def match_score(
             query,
             description,
             prep=prep,
+            brand=brand,
             common_names=common_names,
             additional_descriptions=additional_descriptions,
         ),

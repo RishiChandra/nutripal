@@ -17,8 +17,14 @@ from .types import Cache, NutritionDB, ResolvedFood
 
 
 def _resolve(item: object, db: NutritionDB, cache: Cache | None) -> ResolvedFood:
-    # Pass2Item and AddedItem both expose ``db_query`` and (optional) ``state``.
-    return resolve_food(item.db_query, getattr(item, "state", None), db=db, cache=cache)
+    # Pass1Item, Pass2Item and AddedItem all expose ``db_query``, ``state`` and ``brand``.
+    return resolve_food(
+        item.db_query,
+        getattr(item, "state", None),
+        brand=getattr(item, "brand", None),
+        db=db,
+        cache=cache,
+    )
 
 
 def build_meal_report(

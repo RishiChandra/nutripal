@@ -21,6 +21,8 @@ class FoodHit(BaseModel):
     description: str
     per_100g: Macros = Field(default_factory=dict)
     score: float = Field(ge=0, le=1, description="0-1 relevance of the query to this entry.")
+    data_type: str | None = Field(default=None, description="e.g. 'SR Legacy', 'Branded'.")
+    brand: str | None = Field(default=None, description="A branded product's brand or owner.")
 
 
 class ResolvedFood(BaseModel):
@@ -36,15 +38,21 @@ class ResolvedFood(BaseModel):
 
 @runtime_checkable
 class NutritionDB(Protocol):
-    """Anything that can turn a query (+ preparation) into a single best ``FoodHit``."""
+    """Anything that can turn a query (+ preparation, + brand) into a single best ``FoodHit``."""
 
-    def search(self, query: str, *, prep: str | None = None) -> FoodHit | None: ...
+    def search(
+        self, query: str, *, prep: str | None = None, brand: str | None = None
+    ) -> FoodHit | None: ...
 
 
 @runtime_checkable
 class Cache(Protocol):
-    """Resolution cache keyed on ``(db_query, state)``."""
+    """Resolution cache keyed on ``(db_query, state, brand)``."""
 
-    def get(self, db_query: str, state: str | None) -> ResolvedFood | None: ...
+    def get(
+        self, db_query: str, state: str | None, brand: str | None = None
+    ) -> ResolvedFood | None: ...
 
-    def set(self, db_query: str, state: str | None, resolved: ResolvedFood) -> None: ...
+    def set(
+        self, db_query: str, state: str | None, resolved: ResolvedFood, brand: str | None = None
+    ) -> None: ...

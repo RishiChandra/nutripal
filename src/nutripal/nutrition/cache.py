@@ -1,4 +1,4 @@
-"""On-disk resolution cache keyed on ``(db_query, state)``.
+"""On-disk resolution cache keyed on ``(db_query, state, brand)``.
 
 Food queries repeat heavily across meals and users, so caching the DB resolution makes almost
 every lookup after the first free. Values are the JSON-serialized ``ResolvedFood``.
@@ -15,7 +15,9 @@ from .types import ResolvedFood
 
 # Bump whenever resolution results change (candidate ranking, scoring, nutrient extraction).
 # Files from before versioning read as 0, SQLite's default.
-CACHE_VERSION = 2  # 2: entries named after a "with" part or a compound's modifier are cut
+# 2: entries named after a "with" part or a compound's modifier are cut
+# 3: brands searched in FDC's Branded data, the brand in the key, misses cached
+CACHE_VERSION = 3
 _KEY_SEP = "\x1f"  # ASCII unit separator - cannot collide with spaces in queries/states
 _MEMORY = ":memory:"
 
@@ -38,19 +40,23 @@ class ResolutionCache:
         self._conn.commit()
 
     @staticmethod
-    def _key(db_query: str, state: str | None) -> str:
-        return f"{db_query}{_KEY_SEP}{state or ''}"
+    def _key(db_query: str, state: str | None, brand: str | None = None) -> str:
+        return f"{db_query}{_KEY_SEP}{state or ''}{_KEY_SEP}{brand or ''}"
 
-    def get(self, db_query: str, state: str | None) -> ResolvedFood | None:
+    def get(
+        self, db_query: str, state: str | None, brand: str | None = None
+    ) -> ResolvedFood | None:
         row = self._conn.execute(
-            "SELECT value FROM resolutions WHERE key = ?", (self._key(db_query, state),)
+            "SELECT value FROM resolutions WHERE key = ?", (self._key(db_query, state, brand),)
         ).fetchone()
         return ResolvedFood.model_validate_json(row[0]) if row else None
 
-    def set(self, db_query: str, state: str | None, resolved: ResolvedFood) -> None:
+    def set(
+        self, db_query: str, state: str | None, resolved: ResolvedFood, brand: str | None = None
+    ) -> None:
         self._conn.execute(
             "INSERT OR REPLACE INTO resolutions (key, value) VALUES (?, ?)",
-            (self._key(db_query, state), resolved.model_dump_json()),
+            (self._key(db_query, state, brand), resolved.model_dump_json()),
         )
         self._conn.commit()
 

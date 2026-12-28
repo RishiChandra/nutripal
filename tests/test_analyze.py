@@ -77,7 +77,7 @@ class FakeClient:
 
 
 class FakeDB:
-    def search(self, query: str, *, prep: str | None = None):
+    def search(self, query: str, *, prep: str | None = None, brand: str | None = None):
         return {"chicken": CHICKEN, "rice": RICE}.get(query.lower())
 
 
