@@ -10,8 +10,9 @@ numbers come from the deterministic layer.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 
-from nutripal.schemas import GateOutput, MealReport
+from nutripal.schemas import Exchange, GateOutput, MealReport
 
 PASS1_SYSTEM = """\
 You are a nutrition vision analyst for Nutri Pal. You are given one or more photos of a
@@ -155,9 +156,10 @@ Return ONLY valid JSON matching this schema. No prose outside the JSON."""
 PASS1_USER = "Analyze this meal. Return the JSON."
 
 PASS2_SYSTEM = """\
-You are reconciling a fixed visual estimate against the user's written notes for the same
-meal. The VISUAL ESTIMATE IS THE ANCHOR. Notes are a secondary signal used to validate and
-refine it - never to overwrite a clear visual finding.
+You are reconciling a fixed visual estimate against what the user said about the same meal:
+their notes, and their replies to questions the app asked. The VISUAL ESTIMATE IS THE ANCHOR.
+What the user says is a secondary signal used to validate and refine it - never to overwrite a
+clear visual finding.
 
 Rules:
 - If a note AGREES with the estimate (e.g. "one chicken breast" matches item_1), raise that
@@ -171,20 +173,45 @@ Rules:
 - If a note gives an explicit serving size or weight, you MAY move the gram estimate toward
   it, but record that the change was note-driven and keep the visual range as a sanity bound.
 - Notes are casual and may be irrelevant or partial. Silence about an item is not evidence.
+- With no notes and no replies, keep every item as it is (signal: irrelevant).
 
-Keep every item's schema identical to the input and append a `reconciliation` block per item.
-Recompute each item's overall confidence. reconciliation.signal is one of: agrees,
-agrees_with_quantity, adds_unseen_detail, conflicts, irrelevant.
+Replies (CLARIFICATIONS): each lists the questions the app asked (the item each was about,
+and its type) and the user's reply. A reply is a note about those items, and the most
+specific one you have:
+- To a portion question, it gives that item's quantity: apply the serving-size rule above.
+- To an identity question, it says what the item is: update the item's name and db_query, and
+  raise recognition_confidence unless the reply contradicts a clear visual finding.
+- One reply may answer several questions, or only some of them. Quote it in source_quote.
 
-Output schema (values are examples):
+Database matches: each visual item has a db_match, the nutrition-database entry its db_query
+found, with match_confidence (0-1) and kcal_per_100g. Code searches the database again with
+your db_query after this pass. When a note or reply shows the match is the wrong food, or says
+what the food is, rewrite db_query to name that food the way the database does: the main food
+first, then qualifiers after commas ("bagel, cheese topped"). If db_query already named the
+food and the match is still a different food, a simpler db_query (the main food alone) may
+find it. Say what you changed in reconciliation.action; otherwise keep db_query as it is.
+db_match is input only: don't return it.
+
+brand: keep the visual estimate's; set it when a note names the brand of a packaged item.
+
+Return each item with the output schema's fields and a reconciliation block, and recompute
+each item's overall confidence. reconciliation.signal is one of: agrees, agrees_with_quantity,
+adds_unseen_detail, conflicts, irrelevant.
+
+Output schema (values show the format; they are not defaults to copy):
 {
   "items": [
     {
       "id": "item_1",
       "name": "grilled chicken breast",
-      "db_query": "chicken breast grilled skinless",
+      "state": "grilled, skinless",
+      "db_query": "chicken breast, grilled, skinless",
+      "brand": null,
       "portion": {
-        "grams": 170, "grams_low": 150, "grams_high": 190, "description": "~6 oz, user-stated"
+        "grams": 170,
+        "grams_low": 150,
+        "grams_high": 190,
+        "description": "~6 oz, user-stated"
       },
       "recognition_confidence": 0.95,
       "portion_confidence": 0.85,
@@ -201,8 +228,13 @@ Output schema (values are examples):
   "added_from_notes": [
     {
       "name": "olive oil",
-      "db_query": "olive oil",
-      "portion": {"grams": 10, "grams_low": 5, "grams_high": 15},
+      "db_query": "oil, olive",
+      "brand": null,
+      "portion": {
+        "grams": 10,
+        "grams_low": 5,
+        "grams_high": 15
+      },
       "recognition_confidence": 0.0,
       "portion_confidence": 0.4,
       "overall_confidence": 0.4,
@@ -249,13 +281,17 @@ Output schema (values are examples):
 Return ONLY valid JSON matching this schema."""
 
 
-def pass2_user(visual_estimate_json: str, user_notes: str) -> str:
-    """Assemble the Pass-2 user turn from the (optionally enriched) Pass-1 JSON and notes."""
-    return (
-        f"VISUAL_ESTIMATE:\n{visual_estimate_json}\n\n"
-        f'USER_NOTES:\n"{user_notes}"\n\n'
-        "Reconcile and return the JSON."
-    )
+def pass2_user(
+    visual_estimate_json: str, user_notes: str, exchanges: Sequence[Exchange] = ()
+) -> str:
+    """Assemble the Pass-2 user turn: the enriched Pass-1 JSON, the notes, and any replies to
+    clarification questions, each with the questions it answers."""
+    parts = [f"VISUAL_ESTIMATE:\n{visual_estimate_json}", f'USER_NOTES:\n"{user_notes}"']
+    if exchanges:
+        replies = json.dumps([exchange.model_dump(mode="json") for exchange in exchanges], indent=2)
+        parts.append(f"CLARIFICATIONS:\n{replies}")
+    parts.append("Reconcile and return the JSON.")
+    return "\n\n".join(parts)
 
 
 def pass3_user(gate: GateOutput, report: MealReport) -> str:

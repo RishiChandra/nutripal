@@ -22,6 +22,7 @@ from nutripal.nutrition import (
     aggregate,
     build_meal_report,
     default_db_and_cache,
+    enrich_estimate,
     match_score,
     resolve_food,
     scale_item,
@@ -29,7 +30,7 @@ from nutripal.nutrition import (
 from nutripal.nutrition.client import DEFAULT_DATA_TYPES, is_brand, per_100g
 from nutripal.nutrition.matching import relevance
 from nutripal.nutrition.types import FoodHit
-from nutripal.schemas import Pass2Output, Portion
+from nutripal.schemas import Pass1Output, Pass2Output, Portion
 
 # per-100g fixtures (USDA-ish).
 CHICKEN = FoodHit(
@@ -234,6 +235,38 @@ def test_build_meal_report_end_to_end():
 
 
 # --- cache persistence -----------------------------------------------------
+
+
+def test_enrich_estimate_attaches_each_items_match_for_pass2():
+    pass1 = Pass1Output.model_validate({
+        "items": [
+            {"id": "item_1", "name": "chicken", "state": "grilled", "db_query": "chicken breast",
+             "brand": "Tyson", "portion": {"grams": 140, "grams_low": 110, "grams_high": 185},
+             "recognition_confidence": 0.9, "portion_confidence": 0.7},
+            {"id": "item_2", "name": "mystery", "state": "raw", "db_query": "unicorn steak",
+             "portion": {"grams": 50, "grams_low": 30, "grams_high": 80},
+             "recognition_confidence": 0.3, "portion_confidence": 0.3},
+        ],
+        "scene": {},
+    })
+    db = FakeDB({"chicken": CHICKEN.model_copy(update={"brand": "Tyson", "data_type": "Branded"})})
+    with ResolutionCache(":memory:") as cache:
+        estimate = enrich_estimate(pass1, db=db, cache=cache)
+        build_meal_report(  # after Pass 2 the same items resolve from the cache
+            Pass2Output.model_validate({
+                "items": [_pass2_item(db_query="chicken breast", brand="Tyson")],
+                "meal_confidence": 0.9,
+            }),
+            db=db,
+            cache=cache,
+        )
+    first, second = (item["db_match"] for item in estimate["items"])
+    assert first == {"description": CHICKEN.description, "match_confidence": CHICKEN.score,
+                     "kcal_per_100g": 165, "brand": "Tyson"}
+    assert second == {"description": NO_MATCH_DESCRIPTION, "match_confidence": 0.0,
+                      "kcal_per_100g": None}
+    assert estimate["items"][0]["db_query"] == "chicken breast"  # the estimate itself unchanged
+    assert db.calls == [("chicken breast", "grilled", "Tyson"), ("unicorn steak", "raw", None)]
 
 
 def test_cache_persists_to_disk(tmp_path):

@@ -2,25 +2,29 @@
 
     Photos --Pass 1--> visual estimate
                          |
-              (notes) --Pass 2--> reconciled items
+              [code] enrich_estimate: each item's database match
+                         |
+              (notes, replies) --Pass 2--> reconciled items
                          |
               [code] build_meal_report --> MealReport
                          |
               [code] evaluate_gate --> nothing to ask? -> done (no Pass 3 call)
                          |
-                       Pass 3 words the chosen questions --> ask, append answer to notes,
-                         +------------------------------------- loop back into Pass 2
+                       Pass 3 words the chosen questions --> ask, keep each reply with its
+                         +------------------------------------- questions, back into Pass 2
 
 Pass 1 runs once - the photo estimate is fixed and must never be re-opened by the user's
-words (that is the whole point of the blind-first design). Clarification answers re-enter at
-Pass 2 only. The gate's ask-or-report decision is pure code; the model is called only to word
-the questions, so a meal that passes costs two model calls. A question is never asked twice in
-one meal. Supply ``answer_fn`` to drive the loop (e.g. the voice layer); without it the call
-returns after one round with whatever the gate decided.
+words (that is the whole point of the blind-first design). Clarification replies re-enter at
+Pass 2 only, each paired with the questions it answers: "about two" means nothing without "How
+many eggs were there?". The gate's ask-or-report decision is pure code; the model is called
+only to word the questions, so a meal that passes costs two model calls. A question is never
+asked twice in one meal. Supply ``answer_fn`` to drive the loop (e.g. the voice layer); without
+it the call returns after one round with whatever the gate decided.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from pydantic import BaseModel
@@ -28,10 +32,12 @@ from pydantic import BaseModel
 from nutripal.config import Settings, get_settings
 from nutripal.gate import evaluate_gate
 from nutripal.model import run_pass1, run_pass2, run_pass3
-from nutripal.nutrition import build_meal_report, default_db_and_cache
+from nutripal.nutrition import build_meal_report, default_db_and_cache, enrich_estimate
 from nutripal.nutrition.types import Cache, NutritionDB
 from nutripal.schemas import (
+    AskedQuestion,
     Clarification,
+    Exchange,
     GateOutput,
     GateThresholds,
     MealReport,
@@ -39,7 +45,10 @@ from nutripal.schemas import (
     Pass2Output,
 )
 
-AnswerFn = Callable[[list[Clarification]], str | None]
+# Given a round's questions, returns one reply for all of them (a spoken answer), or one reply
+# per question in order (None or "" for a question left unanswered). None ends the loop.
+Reply = str | Sequence[str | None] | None
+AnswerFn = Callable[[list[Clarification]], Reply]
 
 
 class MealAnalysis(BaseModel):
@@ -50,7 +59,21 @@ class MealAnalysis(BaseModel):
     report: MealReport
     gate: GateOutput
     notes: str
+    exchanges: list[Exchange]
     rounds: int
+
+
+def exchanges_for(clarifications: list[Clarification], reply: Reply) -> list[Exchange]:
+    """Pair what the user said with the questions it answers. Empty if they said nothing."""
+    asked = [AskedQuestion(item_id=c.item_id, type=c.type, question=c.question)
+             for c in clarifications]
+    if reply is None or isinstance(reply, str):
+        text = (reply or "").strip()
+        return [Exchange(asked=asked, reply=text)] if text else []
+    if len(reply) != len(asked):
+        raise ValueError(f"{len(reply)} replies for {len(asked)} questions")
+    return [Exchange(asked=[question], reply=text.strip())
+            for question, text in zip(asked, reply, strict=True) if text and text.strip()]
 
 
 def analyze_meal(
@@ -80,13 +103,16 @@ def analyze_meal(
 
     # Pass 1: blind vision, once. The estimate is the anchor from here on.
     pass1 = run_pass1(images, settings=settings, client=client)
-    pass1_json = pass1.model_dump_json()
+    # Touchpoint 1: Pass 2 sees what each item matched in the database.
+    estimate_json = json.dumps(enrich_estimate(pass1, db=db, cache=cache), indent=2)
 
-    accumulated_notes = notes
+    exchanges: list[Exchange] = []
     asked: set[tuple[str, str]] = set()  # (item_id, type) pairs already put to the user
     rounds = 0
     while True:
-        pass2 = run_pass2(pass1_json, accumulated_notes, settings=settings, client=client)
+        pass2 = run_pass2(
+            estimate_json, notes, exchanges=exchanges, settings=settings, client=client
+        )
         report = build_meal_report(
             pass2, db=db, cache=cache, swing_mode=settings.swing_aggregation
         )
@@ -98,11 +124,11 @@ def analyze_meal(
         if answer_fn is None:
             break  # the caller asks them
 
-        answer = answer_fn(gate.clarifications)
-        if not answer:
+        replied = exchanges_for(gate.clarifications, answer_fn(gate.clarifications))
+        if not replied:
             break
         asked.update((c.item_id, c.type) for c in gate.clarifications)
-        accumulated_notes = f"{accumulated_notes}\n{answer}".strip()
+        exchanges.extend(replied)
         rounds += 1
 
     return MealAnalysis(
@@ -110,6 +136,7 @@ def analyze_meal(
         pass2=pass2,
         report=report,
         gate=gate,
-        notes=accumulated_notes,
+        notes=notes,
+        exchanges=exchanges,
         rounds=rounds,
     )

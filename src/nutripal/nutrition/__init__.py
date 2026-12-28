@@ -13,7 +13,7 @@ from .cache import ResolutionCache
 from .client import NUTRIENT_NUMBERS, USDAFoodDataCentral
 from .compute import aggregate, scale_item
 from .matching import match_score
-from .pipeline import build_meal_report, default_db_and_cache
+from .pipeline import build_meal_report, default_db_and_cache, enrich_estimate
 from .resolve import NO_MATCH_DESCRIPTION, resolve_food
 from .types import Cache, FoodHit, NutritionDB, ResolvedFood
 
@@ -31,6 +31,7 @@ __all__ = [
     "scale_item",
     "aggregate",
     # pipeline
+    "enrich_estimate",
     "build_meal_report",
     "default_db_and_cache",
     # back ends

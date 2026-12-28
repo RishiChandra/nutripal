@@ -12,11 +12,19 @@ these calls - see :mod:`nutripal.nutrition` - and so does the gate's ask-or-repo
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from nutripal.config import Settings, get_settings
 from nutripal.gate import apply_phrasing
-from nutripal.schemas import GateOutput, MealReport, Pass1Output, Pass2Output, Pass3Output
+from nutripal.schemas import (
+    Exchange,
+    GateOutput,
+    MealReport,
+    Pass1Output,
+    Pass2Output,
+    Pass3Output,
+)
 
 from . import prompts
 from .runner import build_request, image_block, run_pass, run_request
@@ -73,14 +81,16 @@ def run_pass2(
     visual_estimate_json: str,
     user_notes: str,
     *,
+    exchanges: Sequence[Exchange] = (),
     settings: Settings | None = None,
     client: Any | None = None,
 ) -> Pass2Output:
+    """Reconcile the (enriched) visual estimate with the notes and any clarification replies."""
     settings = settings or get_settings()
     return run_pass(
         model=settings.model_for("pass2"),
         system=prompts.PASS2_SYSTEM,
-        user=prompts.pass2_user(visual_estimate_json, user_notes),
+        user=prompts.pass2_user(visual_estimate_json, user_notes, exchanges),
         schema=Pass2Output,
         client=client,
         settings=settings,

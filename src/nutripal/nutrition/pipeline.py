@@ -1,13 +1,20 @@
-"""Top-level deterministic pass: ``Pass2Output`` -> ``MealReport`` (the Pass-3 gate's input).
+"""The deterministic layer's two touchpoints.
 
-Resolves every reconciled item and every note-added item against the nutrition DB, scales each
-by its portion range, and aggregates. Items added from notes get a synthetic id and
-``source="notes"``; everything carried from the photo is ``source="photo"``.
+- :func:`enrich_estimate` (after Pass 1): attaches each item's database match to the visual
+  estimate, so Pass 2 can see when a note or a reply shows the match is the wrong food.
+- :func:`build_meal_report` (after Pass 2): ``Pass2Output`` -> ``MealReport``, the gate's input.
+  Resolves every reconciled item and every note-added item against the nutrition DB, scales
+  each by its portion range, and aggregates. Items added from notes get a synthetic id and
+  ``source="notes"``; everything carried from the photo is ``source="photo"``.
+
+Both resolve through the same cache, so an item Pass 2 leaves alone costs one lookup.
 """
 from __future__ import annotations
 
+from typing import Any
+
 from nutripal.config import get_settings
-from nutripal.schemas import MealReport, Pass2Output
+from nutripal.schemas import MealReport, Pass1Output, Pass2Output
 
 from .cache import ResolutionCache
 from .client import USDAFoodDataCentral
@@ -25,6 +32,29 @@ def _resolve(item: object, db: NutritionDB, cache: Cache | None) -> ResolvedFood
         db=db,
         cache=cache,
     )
+
+
+def enrich_estimate(
+    pass1: Pass1Output, *, db: NutritionDB, cache: Cache | None = None
+) -> dict[str, Any]:
+    """Pass 1's estimate as JSON-ready data, each item with the ``db_match`` its query found.
+
+    The match shows the entry's description, ``match_confidence`` and calories per 100 g
+    (rounded: this is an output edge). It is for Pass 2 to read, never to compute with: the
+    report is built from Pass 2's own ``db_query`` afterwards.
+    """
+    estimate = pass1.model_dump(mode="json")
+    for item, data in zip(pass1.items, estimate["items"], strict=True):
+        resolved = _resolve(item, db, cache)
+        match = resolved.db_match
+        data["db_match"] = {
+            "description": match.description,
+            "match_confidence": match.match_confidence,
+            "kcal_per_100g": round(resolved.kcal_per_g * 100) if resolved.per_g else None,
+        }
+        if match.brand:
+            data["db_match"]["brand"] = match.brand
+    return estimate
 
 
 def build_meal_report(

@@ -10,7 +10,7 @@ import pytest
 
 from nutripal.model import prompts
 from nutripal.model.runner import json_format
-from nutripal.schemas import Pass1Output
+from nutripal.schemas import AskedQuestion, Exchange, Pass1Output, Pass2Output
 
 DOC = Path(__file__).resolve().parents[1] / "docs" / "photo_subagent_prompts.md"
 
@@ -76,11 +76,34 @@ def test_brand_is_in_the_structured_output_schema():
     assert "brand" in item["properties"]
 
 
-@pytest.mark.parametrize("pass_name", ["PASS1"])
-def test_design_doc_matches_the_runtime_prompt(pass_name):
+@pytest.mark.parametrize(
+    ("pass_name", "title"),
+    [
+        ("PASS1", "Pass 1 — Blind Vision Extraction"),
+        ("PASS2", "Pass 2 — Reconcile With User Notes"),
+    ],
+)
+def test_design_doc_matches_the_runtime_prompt(pass_name, title):
     system = getattr(prompts, f"{pass_name}_SYSTEM")
-    section = _doc_section("Pass 1 — Blind Vision Extraction")
+    section = _doc_section(title)
     doc_system = _code_block(section, "System")
     runtime_body = system.split("\n\nOutput schema", 1)[0]
     assert doc_system.split("\n\nReturn ONLY", 1)[0] == runtime_body
     assert json.loads(_code_block(section, "Output schema")) == _example(system)
+
+
+def test_pass2_example_is_valid_output():
+    example = Pass2Output.model_validate(_example(prompts.PASS2_SYSTEM))
+    assert example.items[0].db_query == "chicken breast, grilled, skinless"  # USDA order
+    assert "db_match" not in json.dumps(_example(prompts.PASS2_SYSTEM))  # input only
+
+
+def test_pass2_user_pairs_each_reply_with_its_questions():
+    asked = AskedQuestion(item_id="item_2", type="portion", question="How many eggs?")
+    text = prompts.pass2_user('{"items": []}', "", [Exchange(asked=[asked], reply="two")])
+    head = 'VISUAL_ESTIMATE:\n{"items": []}\n\nUSER_NOTES:\n""\n\nCLARIFICATIONS:\n'
+    assert text.startswith(head)
+    assert text.endswith("Reconcile and return the JSON.")
+    replies = json.loads(text.split("CLARIFICATIONS:\n", 1)[1].rsplit("\n\nReconcile", 1)[0])
+    assert replies == [{"asked": [asked.model_dump()], "reply": "two"}]
+    assert "CLARIFICATIONS" not in prompts.pass2_user("{}", "grilled chicken")

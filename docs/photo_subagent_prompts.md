@@ -207,16 +207,23 @@ Analyze this meal. Return the JSON.
 
 ## Pass 2 — Reconcile With User Notes
 
-**Model input:** the Pass-1 JSON (optionally already enriched with DB macros) **plus** the
-user's free-form notes. Photos are *not* re-sent — the visual estimate is already fixed and
+**Model input:** the Pass-1 JSON, each item enriched with its database match (touchpoint 1
+below), **plus** the user's free-form notes and, after a clarification round, each reply with
+the questions it answers. Photos are *not* re-sent — the visual estimate is already fixed and
 this pass must not re-open it from scratch.
+
+Why the match: the code looks the food up again from Pass 2's `db_query`, so Pass 2 is where a
+wrong match gets fixed, and only a note or a reply can show it is wrong. Why the questions: a
+reply such as "about two" means nothing without "How many eggs were there?". With no notes and
+no replies, Pass 2 keeps every item as it is, which is why the benchmark can skip it.
 
 ### System
 
 ```
-You are reconciling a fixed visual estimate against the user's written notes for the same
-meal. The VISUAL ESTIMATE IS THE ANCHOR. Notes are a secondary signal used to validate and
-refine it — never to overwrite a clear visual finding.
+You are reconciling a fixed visual estimate against what the user said about the same meal:
+their notes, and their replies to questions the app asked. The VISUAL ESTIMATE IS THE ANCHOR.
+What the user says is a secondary signal used to validate and refine it - never to overwrite a
+clear visual finding.
 
 Rules:
 - If a note AGREES with the estimate (e.g. "one chicken breast" matches item_1), raise that
@@ -230,22 +237,59 @@ Rules:
 - If a note gives an explicit serving size or weight, you MAY move the gram estimate toward
   it, but record that the change was note-driven and keep the visual range as a sanity bound.
 - Notes are casual and may be irrelevant or partial. Silence about an item is not evidence.
+- With no notes and no replies, keep every item as it is (signal: irrelevant).
 
-Keep every item's schema identical to the input and append a `reconciliation` block per item.
-Recompute each item's overall confidence. Return ONLY valid JSON.
+Replies (CLARIFICATIONS): each lists the questions the app asked (the item each was about,
+and its type) and the user's reply. A reply is a note about those items, and the most
+specific one you have:
+- To a portion question, it gives that item's quantity: apply the serving-size rule above.
+- To an identity question, it says what the item is: update the item's name and db_query, and
+  raise recognition_confidence unless the reply contradicts a clear visual finding.
+- One reply may answer several questions, or only some of them. Quote it in source_quote.
+
+Database matches: each visual item has a db_match, the nutrition-database entry its db_query
+found, with match_confidence (0-1) and kcal_per_100g. Code searches the database again with
+your db_query after this pass. When a note or reply shows the match is the wrong food, or says
+what the food is, rewrite db_query to name that food the way the database does: the main food
+first, then qualifiers after commas ("bagel, cheese topped"). If db_query already named the
+food and the match is still a different food, a simpler db_query (the main food alone) may
+find it. Say what you changed in reconciliation.action; otherwise keep db_query as it is.
+db_match is input only: don't return it.
+
+brand: keep the visual estimate's; set it when a note names the brand of a packaged item.
+
+Return each item with the output schema's fields and a reconciliation block, and recompute
+each item's overall confidence. reconciliation.signal is one of: agrees, agrees_with_quantity,
+adds_unseen_detail, conflicts, irrelevant.
+
+Return ONLY valid JSON matching the schema.
 ```
 
 ### User
 
 ```
 VISUAL_ESTIMATE:
-{ ...Pass 1 JSON, optionally with db macros merged in... }
+{ ...Pass 1 JSON; each item also has "db_match": {"description", "match_confidence",
+  "kcal_per_100g"}... }
 
 USER_NOTES:
 "about 6oz chicken, jasmine rice maybe a cup and a half, cooked in olive oil"
 
+CLARIFICATIONS:
+[
+  {
+    "asked": [
+      {"item_id": "item_1", "type": "portion", "question": "About how big was the chicken: one breast, or two?"}
+    ],
+    "reply": "just the one"
+  }
+]
+
 Reconcile and return the JSON.
 ```
+
+`CLARIFICATIONS` appears only after a round of questions. One spoken reply may answer every
+question of its round; then its `asked` lists them all.
 
 ### Output schema
 
@@ -255,8 +299,15 @@ Reconcile and return the JSON.
     {
       "id": "item_1",
       "name": "grilled chicken breast",
-      "db_query": "chicken breast grilled skinless",
-      "portion": { "grams": 170, "grams_low": 150, "grams_high": 190, "description": "~6 oz, user-stated" },
+      "state": "grilled, skinless",
+      "db_query": "chicken breast, grilled, skinless",
+      "brand": null,
+      "portion": {
+        "grams": 170,
+        "grams_low": 150,
+        "grams_high": 190,
+        "description": "~6 oz, user-stated"
+      },
       "recognition_confidence": 0.95,
       "portion_confidence": 0.85,
       "overall_confidence": 0.88,
@@ -265,15 +316,29 @@ Reconcile and return the JSON.
         "source_quote": "about 6oz chicken",
         "estimate_changed": true,
         "confidence_delta": 0.35,
-        "action": "Moved grams 140→170 to match stated 6oz; tightened range; raised portion_confidence."
+        "action": "Moved grams 140->170 to match stated 6oz; tightened range."
       }
     }
   ],
   "added_from_notes": [
-    { "name": "olive oil", "db_query": "olive oil", "portion": { "grams": 10, "grams_low": 5, "grams_high": 15 },
-      "recognition_confidence": 0.0, "portion_confidence": 0.4, "overall_confidence": 0.4,
-      "reconciliation": { "signal": "adds_unseen_detail", "source_quote": "cooked in olive oil",
-        "action": "Added cooking oil not visible in photo; est. 1 tbsp." } }
+    {
+      "name": "olive oil",
+      "db_query": "oil, olive",
+      "brand": null,
+      "portion": {
+        "grams": 10,
+        "grams_low": 5,
+        "grams_high": 15
+      },
+      "recognition_confidence": 0.0,
+      "portion_confidence": 0.4,
+      "overall_confidence": 0.4,
+      "reconciliation": {
+        "signal": "adds_unseen_detail",
+        "source_quote": "cooked in olive oil",
+        "action": "Added cooking oil not visible in photo; est. 1 tbsp."
+      }
+    }
   ],
   "conflicts": [],
   "meal_confidence": 0.82
@@ -306,15 +371,17 @@ def resolve_food(db_query, state, brand=None):
     }
 
 def enrich(item):
+    """What Pass 2 sees for each visual item (code: nutrition.enrich_estimate)."""
     m = resolve_food(item["db_query"], item.get("state"), item.get("brand"))
-    item["db_match"] = {"fdc_id": m["fdc_id"], "description": m["description"],
-                        "match_confidence": m["match_confidence"]}
-    item["per_g"] = m["per_g"]                             # kcal_per_g = per_g["kcal"]
-    return item
+    item["db_match"] = {"description": m["description"],
+                        "match_confidence": m["match_confidence"],
+                        "kcal_per_100g": round(m["per_g"]["kcal"] * 100) if m["per_g"] else None}
+    return item                                            # Pass 2 reads it, never returns it
 
 # ---- Touchpoint 2: after Pass 2 — re-scale with final grams, swings, totals ----
-# Re-run enrich() first for any item Pass 2 ADDED (e.g. "olive oil") or re-identified,
-# since its db_query / grams changed.
+# Resolve every item again from Pass 2's db_query (code: nutrition.build_meal_report). Items
+# Pass 2 left alone come from the cache; ones it ADDED (e.g. "olive oil") or re-identified
+# are new lookups.
 
 def scale(item):
     p = item["portion"]

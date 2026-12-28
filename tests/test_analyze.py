@@ -7,18 +7,21 @@ No network.
 """
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
+import pytest
+
 from nutripal import analyze_meal
-from nutripal.analyze import MealAnalysis
+from nutripal.analyze import MealAnalysis, exchanges_for
 from nutripal.config import Settings
 from nutripal.model import prompts
 from nutripal.nutrition import FoodHit
-from nutripal.schemas import GateThresholds
+from nutripal.schemas import AskedQuestion, Clarification, Exchange, GateThresholds
 
 PASS1_JSON = (
     '{"items":[{"id":"item_1","name":"chicken","state":"grilled",'
-    '"db_query":"chicken breast grilled","portion":{"grams":140,"grams_low":110,'
+    '"db_query":"chicken","portion":{"grams":140,"grams_low":110,'
     '"grams_high":185},"recognition_confidence":0.9,"portion_confidence":0.5}],'
     '"scene":{"photo_count":1,"single_angle":true}}'
 )
@@ -113,16 +116,21 @@ def test_clarification_loop_feeds_answer_into_pass2():
 
     assert result.rounds == 1
     assert result.gate.gate == "pass" and result.gate.finalize is True
-    assert "about one breast" in result.notes
+    assert result.notes == ""  # the user's own notes, untouched
     assert len(answers) == 1  # asked once, in the model's words
     assert answers[0][0].question == "One chicken breast, or two?"
     assert answers[0][0].type == "portion"
+    asked = AskedQuestion(item_id="item_1", type="portion", question="One chicken breast, or two?")
+    assert result.exchanges == [Exchange(asked=[asked], reply="about one breast")]
     # 4 model calls: p1, p2 (wide), p3 (words the question), p2 again (tight: passes, no p3)
     assert len(client.messages.calls) == 4
     assert client.messages.calls[2]["system"] == prompts.PASS3_SYSTEM
-    # the answer re-entered at the SECOND Pass 2 (call index 3), not Pass 1
-    assert "about one breast" in _last_user_text(client.messages.calls[3])
-    assert "VISUAL_ESTIMATE" in _last_user_text(client.messages.calls[3])
+    # the reply re-entered at the SECOND Pass 2 (call index 3), not Pass 1, with its question
+    first, second = (_last_user_text(client.messages.calls[i]) for i in (1, 3))
+    assert "CLARIFICATIONS" not in first
+    assert "VISUAL_ESTIMATE" in second
+    replies = json.loads(second.split("CLARIFICATIONS:\n", 1)[1].rsplit("\n\nReconcile", 1)[0])
+    assert replies == [{"asked": [asked.model_dump()], "reply": "about one breast"}]
 
 
 def test_never_asks_the_same_question_twice():
@@ -173,3 +181,37 @@ def test_no_answer_fn_returns_worded_questions_after_first_gate():
     # questions surfaced for the caller to handle, already worded for voice
     assert [c.question for c in result.gate.clarifications] == ["One chicken breast, or two?"]
     assert len(client.messages.calls) == 3
+
+
+def test_pass2_sees_each_items_database_match():
+    client = FakeClient(PASS1_JSON, PASS2_TIGHT)
+    analyze_meal([b"img"], "", db=FakeDB(), client=client, settings=Settings())
+    estimate = _last_user_text(client.messages.calls[1]).split("VISUAL_ESTIMATE:\n", 1)[1]
+    estimate = json.loads(estimate.split("\n\nUSER_NOTES", 1)[0])
+    assert estimate["items"][0]["db_match"] == {
+        "description": "Chicken, breast, grilled",
+        "match_confidence": 0.9,
+        "kcal_per_100g": 165,
+    }
+
+
+def _clarifications(*item_ids: str) -> list[Clarification]:
+    return [
+        Clarification(item_id=i, type="portion", question=f"How much {i}?", removes_kcal_swing=50)
+        for i in item_ids
+    ]
+
+
+def test_one_spoken_reply_answers_every_question_of_its_round():
+    (exchange,) = exchanges_for(_clarifications("item_1", "item_2"), " two eggs, butter ")
+    assert [q.item_id for q in exchange.asked] == ["item_1", "item_2"]
+    assert exchange.reply == "two eggs, butter"
+
+
+def test_replies_per_question_skip_the_unanswered_ones():
+    exchanges = exchanges_for(_clarifications("item_1", "item_2", "item_3"), ["two", None, " "])
+    assert [(e.asked[0].item_id, e.reply) for e in exchanges] == [("item_1", "two")]
+    assert exchanges_for(_clarifications("item_1"), "") == []
+    assert exchanges_for(_clarifications("item_1"), None) == []
+    with pytest.raises(ValueError):
+        exchanges_for(_clarifications("item_1", "item_2"), ["two"])

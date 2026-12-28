@@ -6,8 +6,10 @@ Every field the JSON schemas in ``docs/photo_subagent_prompts.md`` define lives 
 from __future__ import annotations
 
 from .gate import (
+    AskedQuestion,
     Clarification,
     Driver,
+    Exchange,
     GateOutput,
     GateThresholds,
     Mode,
@@ -41,6 +43,8 @@ __all__ = [
     "Clarification",
     "GateOutput",
     "Mode",
+    "AskedQuestion",
+    "Exchange",
     # pass 3 (phrasing)
     "PhrasedQuestion",
     "Pass3Output",

@@ -216,13 +216,10 @@ def models_used(settings: Settings) -> dict[str, str]:
     return {p: settings.model_for(p) for p in PASSES}
 
 
-def answer_in_terminal(clarifications: list[Any]) -> str | None:
-    replies = []
-    for c in clarifications:
-        reply = input(f"    ? {c.question}\n    > ").strip()
-        if reply:
-            replies.append(reply)
-    return " ".join(replies) or None
+def answer_in_terminal(clarifications: list[Any]) -> list[str] | None:
+    """One reply per question, in order; a blank line leaves that question unanswered."""
+    replies = [input(f"    ? {c.question}\n    > ").strip() for c in clarifications]
+    return replies if any(replies) else None
 
 
 def summary_lines(analysis: Any) -> list[str]:

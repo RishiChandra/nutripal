@@ -82,6 +82,22 @@ class GateOutput(BaseModel):
     notes_for_user_facing_report: str | None = None
 
 
+class AskedQuestion(BaseModel):
+    """A clarification as the user heard it: which item, which kind, in the words used."""
+
+    item_id: str
+    type: Mode
+    question: str
+
+
+class Exchange(BaseModel):
+    """One reply from the user and the question(s) it answers. A spoken reply often covers
+    every question of its round, so one reply may answer several."""
+
+    asked: list[AskedQuestion]
+    reply: str
+
+
 class PhrasedQuestion(BaseModel):
     item_id: str
     question: str
