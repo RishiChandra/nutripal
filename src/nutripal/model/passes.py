@@ -2,18 +2,20 @@
 
     run_pass1(images)                 -> Pass1Output   (blind vision; photos only)
     run_pass2(estimate_json, notes)   -> Pass2Output   (reconcile; no photos re-sent)
-    run_pass3(report[, thresholds])   -> GateOutput    (clarification gate)
+    run_pass3(gate, report)           -> GateOutput    (words the questions the gate chose)
 
 Each pass's model is independently configurable via ``PASS1_MODEL`` / ``PASS2_MODEL`` /
 ``PASS3_MODEL`` (falling back to ``DEFAULT_MODEL``). The deterministic layer runs *between*
-these calls - see :mod:`nutripal.nutrition`.
+these calls - see :mod:`nutripal.nutrition` - and so does the gate's ask-or-report decision
+(:func:`nutripal.gate.evaluate_gate`), which decides whether Pass 3 runs at all.
 """
 from __future__ import annotations
 
 from typing import Any
 
 from nutripal.config import Settings, get_settings
-from nutripal.schemas import GateOutput, GateThresholds, MealReport, Pass1Output, Pass2Output
+from nutripal.gate import apply_phrasing
+from nutripal.schemas import GateOutput, MealReport, Pass1Output, Pass2Output, Pass3Output
 
 from . import prompts
 from .runner import run_pass
@@ -57,18 +59,27 @@ def run_pass2(
 
 
 def run_pass3(
+    gate: GateOutput,
     report: MealReport,
-    thresholds: GateThresholds | None = None,
     *,
     settings: Settings | None = None,
     client: Any | None = None,
 ) -> GateOutput:
+    """Word the questions ``evaluate_gate`` chose, for voice; returns ``gate`` with that wording.
+
+    The model sees only the chosen questions and changes only their text: the decision, the
+    question types, their order and every number stay the code's. With nothing to ask, returns
+    ``gate`` unchanged without calling the model.
+    """
+    if not gate.clarifications:
+        return gate
     settings = settings or get_settings()
-    return run_pass(
+    phrased = run_pass(
         model=settings.model_for("pass3"),
         system=prompts.PASS3_SYSTEM,
-        user=prompts.pass3_user(report, thresholds or GateThresholds()),
-        schema=GateOutput,
+        user=prompts.pass3_user(gate, report),
+        schema=Pass3Output,
         client=client,
         settings=settings,
     )
+    return apply_phrasing(gate, phrased)

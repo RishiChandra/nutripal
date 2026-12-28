@@ -4,11 +4,14 @@ These are the runtime copies of the templates in ``docs/photo_subagent_prompts.m
 authoritative design). Keep them in sync with that file. Each system prompt ends with that
 pass's "Output schema" example from the doc; the runner also enforces the matching Pydantic
 schema through structured outputs. The model emits only identity + ``db_query`` + grams +
-confidences; all macro numbers come from the deterministic layer.
+confidences, and in Pass 3 the wording of questions the code has already chosen; all macro
+numbers come from the deterministic layer.
 """
 from __future__ import annotations
 
-from nutripal.schemas import GateThresholds, MealReport
+import json
+
+from nutripal.schemas import GateOutput, MealReport
 
 PASS1_SYSTEM = """\
 You are a nutrition vision analyst for Nutri Pal. You are given one or more photos of a
@@ -140,64 +143,30 @@ Output schema (values are examples):
 Return ONLY valid JSON matching this schema."""
 
 PASS3_SYSTEM = """\
-You decide whether Nutri Pal's meal estimate is confident enough to finalize, and if not,
-you write the smallest set of spoken questions that would most shrink the meal's calorie
-uncertainty.
+You word the clarifying questions Nutri Pal's voice assistant is about to ask about a meal.
+Code has already decided that the meal needs them, which foods to ask about, and whether each
+question is about the PORTION (how much there was) or the IDENTITY (what the food is). Don't
+revisit those decisions: write exactly one question per entry, for that entry's item_id.
 
-For each item you are given:
-  kcal_point              calories at the best-estimate grams
-  kcal_low, kcal_high     calories at the low/high ends of the portion range
-  kcal_swing              kcal_high - kcal_low  (this item's calorie uncertainty)
-  recognition_confidence  how sure the item's identity is
-and for the meal: total_kcal_point and total_kcal_swing.
-
-IMPACT IS kcal_swing, NOT share of the total. An item with a small point estimate can still
-have a large swing if it is calorie-dense and its portion is uncertain (oil, butter, nut
-butter, dressing, cheese, syrup). An item that is a big share of calories but tightly bounded
-needs no question.
-
-Two failure modes, two kinds of question:
-- PORTION uncertainty -> large kcal_swing. Ask a portion question ("about a tablespoon of oil,
-  or two?"). The answer collapses that swing.
-- IDENTITY uncertainty -> low recognition_confidence on a calorically material item. A wrong
-  ID means kcal_per_g itself is wrong, which the portion range does NOT capture. Ask an
-  identity question ("is that olive oil, or butter?").
-
-Decide:
-- PASS if total_kcal_swing <= band_tolerance_kcal
-  AND no single item has kcal_swing > item_swing_kcal
-  AND no item with kcal_high >= material_kcal has recognition_confidence < id_threshold.
-- Otherwise NEEDS_CLARIFICATION.
-
-When asking, rank by the calorie uncertainty each question removes: biggest kcal_swing first,
-then identity risks on material items. Ask at most max_questions. Phrase each as ONE short
-spoken question with a concrete anchor, targeting the specific failure mode.
-
-gate is "pass" or "needs_clarification"; each driver's mode and each question's type is
-"portion" or "identity".
+Each question is spoken aloud and must be answerable in one breath:
+- One short question, 15 words or fewer. No greeting, preamble or explanation of why you ask.
+- Give a concrete anchor: two everyday options the user can pick between or correct.
+- PORTION: turn grams_low and grams_high into everyday units for that food (cups, tablespoons,
+  slices, pieces, a fist, a palm) and offer them as the two options: "Was the rice about a
+  cup, or closer to two?" Use grams only when no everyday unit fits.
+- IDENTITY: offer what it looked like and the likeliest alternative with different calories:
+  "Was that olive oil, or butter?" When the reason says the database matched it to an entry
+  that may be a different food, name that entry in plain words as the alternative: "Was that a
+  cheese bagel, or a soft pretzel?" When the reason says no database entry was found, just ask
+  what the food was.
+- Never mention calories, confidence, scores or the database.
 
 Output schema (values are examples):
 {
-  "gate": "needs_clarification",
-  "total_kcal_point": 640,
-  "total_kcal_swing": 185,
-  "finalize": false,
-  "drivers": [
-    {"item_id": "item_3", "name": "olive oil", "mode": "portion",
-     "kcal_point": 90, "kcal_swing": 90,
-     "reason": "5-15g at ~9 kcal/g - small point estimate, large swing"},
-    {"item_id": "item_2", "name": "white rice", "mode": "portion",
-     "kcal_point": 270, "kcal_swing": 95,
-     "reason": "1-2 cups; dense and wide range"}
-  ],
-  "clarifications": [
-    {"item_id": "item_2", "type": "portion",
-     "question": "Was the rice about a cup, or closer to two?", "removes_kcal_swing": 95},
-    {"item_id": "item_3", "type": "portion",
-     "question": "Was there about a tablespoon of oil, or closer to two?",
-     "removes_kcal_swing": 90}
-  ],
-  "notes_for_user_facing_report": "Calorie range 560-745 pending rice and oil portions."
+  "questions": [
+    {"item_id": "item_2", "question": "Was the rice about a cup, or closer to two?"},
+    {"item_id": "item_1", "question": "Was that a cheese bagel, or a soft pretzel?"}
+  ]
 }
 
 Return ONLY valid JSON matching this schema."""
@@ -212,10 +181,24 @@ def pass2_user(visual_estimate_json: str, user_notes: str) -> str:
     )
 
 
-def pass3_user(report: MealReport, thresholds: GateThresholds) -> str:
-    """Assemble the Pass-3 user turn from the aggregated report and the gate thresholds."""
+def pass3_user(gate: GateOutput, report: MealReport) -> str:
+    """Assemble the Pass-3 user turn: only the questions the code gate chose, each with the food,
+    and for a portion question its gram range, for an identity question the gate's reason."""
+    items = {item.id: item for item in report.items}
+    reasons = {(d.item_id, d.mode): d.reason for d in gate.drivers}
+    entries = []
+    for c in gate.clarifications:
+        item = items.get(c.item_id)
+        entry = {"item_id": c.item_id, "type": c.type, "food": item.name if item else c.item_id}
+        if c.type == "identity":
+            entry["reason"] = reasons.get((c.item_id, c.type), "")
+        elif item is not None and item.portion is not None:
+            p = item.portion
+            entry |= {"grams": p.grams, "grams_low": p.grams_low, "grams_high": p.grams_high}
+            if p.description:
+                entry["portion_description"] = p.description
+        entries.append(entry)
     return (
-        f"THRESHOLDS: {thresholds.model_dump_json()}\n\n"
-        f"REPORT:\n{report.model_dump_json()}\n\n"
-        "Evaluate and return the JSON."
+        f"QUESTIONS:\n{json.dumps(entries, indent=2)}\n\n"
+        "Write one spoken question per entry and return the JSON."
     )

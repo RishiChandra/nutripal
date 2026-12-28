@@ -1,11 +1,15 @@
 """Deterministic-layer contracts: DB match, per-gram densities, scaled items, meal report.
 
 All macro numbers and arithmetic live in code (never the model). ``per_g`` holds per-gram
-densities; scaling multiplies by grams. This module also defines the report handed to Pass 3.
+densities; scaling multiplies by grams. This module also defines the report the gate decides on.
 """
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+from .pass1 import Portion
 
 # Nutrient map keyed by name. Well-known keys: kcal, protein, carb, fat, fiber (extensible).
 Macros = dict[str, float]
@@ -25,11 +29,15 @@ class ScaledItem(BaseModel):
     Design call-out: BOTH ``recognition_confidence`` and ``match_confidence`` are carried
     through, so the gate can raise an identity question from either a weak visual ID or a weak
     DB match (a bad match means ``kcal_per_g`` itself is wrong - which the portion range cannot
-    capture).
+    capture). ``portion`` is the gram range the calories were scaled from; the questions about an
+    item are phrased from it.
     """
 
     id: str
     name: str
+    portion: Portion | None = Field(
+        default=None, description="Final (Pass 2) grams and range behind the kcal figures."
+    )
     db_match: DbMatch | None = None
     per_g: Macros = Field(default_factory=dict)
     macros: Macros = Field(default_factory=dict)
@@ -48,10 +56,14 @@ class ScaledItem(BaseModel):
 
 
 class MealReport(BaseModel):
-    """Aggregate report and the input document to the Pass-3 gate."""
+    """Aggregate report and the input document to the gate (``nutripal.gate.evaluate_gate``)."""
 
     items: list[ScaledItem]
     totals: Macros = Field(default_factory=dict)
     total_kcal_point: float
     total_kcal_swing: float
+    swing_aggregation: Literal["linear", "quadrature"] = Field(
+        default="linear",
+        description="How total_kcal_swing combines the item swings: a sum, or root-sum-square.",
+    )
     kcal_band: tuple[float, float] = Field(description="Asymmetric [low, high] calorie band.")

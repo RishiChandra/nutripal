@@ -10,6 +10,7 @@ from nutripal.schemas import (
     MealReport,
     Pass1Output,
     Pass2Output,
+    Pass3Output,
 )
 
 PASS1_EXAMPLE = {
@@ -134,8 +135,23 @@ def test_gate_threshold_defaults():
         t.item_swing_kcal,
         t.material_kcal,
         t.id_threshold,
+        t.match_threshold,
         t.max_questions,
-    ) == (120, 60, 40, 0.6, 2)
+    ) == (120, 60, 40, 0.6, 0.7, 2)
+
+
+def test_gate_thresholds_reject_out_of_range_values():
+    with pytest.raises(ValidationError):
+        GateThresholds(match_threshold=1.5)
+    with pytest.raises(ValidationError):
+        GateThresholds(max_questions=-1)
+
+
+def test_pass3_output_round_trips():
+    out = Pass3Output.model_validate(
+        {"questions": [{"item_id": "item_2", "question": "Was the rice about a cup, or two?"}]}
+    )
+    assert out.questions[0].item_id == "item_2"
 
 
 def test_inverted_portion_range_rejected():
