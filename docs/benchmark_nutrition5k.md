@@ -63,6 +63,53 @@ also says how much of the true weight the pairs cover.
 - Each run writes `report.md`, `summary.json`, `scores.jsonl` and `predictions.csv` to
   `.cache/benchmarks/nutrition5k/runs/<timestamp>/` (gitignored).
 
+## Multi-photo test: overhead alone vs overhead + side photos
+
+Nutri Pal takes several photos of one meal, and Pass 1 is told to widen its ranges when it has
+a single angle. The pilot sent only the overhead photo, the hardest case for portions: from
+straight above, the height of the food can't be seen. This test sends the same plates with
+the same prompt twice, once with the overhead photo alone and once with two side photos added,
+and compares the results plate by plate.
+
+Nutrition5k has no side photos, only side videos, so the harness makes photos from them:
+
+- Four cameras film each plate while moving around it. A and D look down from high up, B and
+  C from low. The test uses **A and C**: two heights, from opposite sides of the plate.
+- Each video is raw H.264: about 40 frames of 1920x1080, 7-13 MB, **filmed upside down**.
+  The harness takes the first frame, turns it right side up, and saves it as a 640-pixel-wide
+  JPEG, the overhead photo's width. Each extra photo costs about 300 input tokens.
+- The first frame decodes from the first ~0.25 MB of its video, so `fetch` downloads only the
+  first 1 MB of each video (4 MB if the frame is still cut off). For 100 plates that is about
+  200 MB of video instead of about 2 GB.
+- 33 of the 507 test plates have no side videos. To score both arms on the same plates, the
+  overhead-only arm runs with `--plates-with-side A,C`: it picks the same plates but doesn't
+  send their side photos.
+- Taking the stills needs PyAV, the package's optional `benchmark` extra:
+  `pip install -e ".[benchmark]"` (or `uv pip install -e ".[benchmark]"`).
+
+```bash
+.venv/bin/python scripts/benchmark_nutrition5k.py fetch --limit 100 --side A,C
+```
+
+```bash
+.venv/bin/python scripts/benchmark_nutrition5k.py run --limit 100 --plates-with-side A,C --budget 3
+```
+
+```bash
+.venv/bin/python scripts/benchmark_nutrition5k.py run --limit 100 --side A,C --budget 3.5
+```
+
+```bash
+.venv/bin/python scripts/benchmark_nutrition5k.py compare <overhead run> <side run>
+```
+
+`compare` reads two runs' `scores.jsonl`, keeps the plates they share, and reports both runs'
+accuracy and uncertainty side by side, plus how many plates each got closer on, with a sign
+test. The report is saved under `.cache/benchmarks/nutrition5k/comparisons/`.
+
+One caveat: rig cameras frame every plate the same way, from known heights, which handheld
+phone photos won't. Read the result as what a well-taken side photo can add.
+
 ## Pilot results (2026-12-12)
 
 19 test plates (a 20th was excluded for a wrong label, see below). They were drawn in the
@@ -183,5 +230,8 @@ Nutrition5k's fixed camera and plates, which users' photos won't share.
   all plates); the `depth_*` splits are exactly the plates with overhead photos.
 - 240 of the 5,006 plates have zero weight or zero kcal in the metadata (1 in the test
   split). They are scored like any other plate, as the official eval script does.
+- Side videos exist for 4,793 plates. They are raw H.264 streams (`.h264`, no container),
+  although the README's frame-extraction example reads an `.mp4`, and the frames are upside
+  down.
 
 Data: Nutrition5k, © Google, CC BY 4.0.

@@ -14,6 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff==0.16.7"]
+benchmark = ["av>=14"]  # side photos for the Nutrition5k benchmark (scripts/benchmark_nutrition5k.py)
 
 [build-system]
 requires = ["hatchling"]

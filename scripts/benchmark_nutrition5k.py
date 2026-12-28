@@ -12,9 +12,18 @@ are documented in ``nutripal.benchmark.scoring``.
     # 3. run: Pass 1 on Claude is billed (stops at --budget); USDA lookups are free and cached
     .venv/bin/python scripts/benchmark_nutrition5k.py run --limit 20
 
+Several photos per meal: ``--side A,C`` adds a still from two of each plate's side-angle videos
+to its overhead photo. Taking the stills needs PyAV (``pip install -e ".[benchmark]"``). To
+compare with the overhead photo alone on exactly the same plates:
+
+    .venv/bin/python scripts/benchmark_nutrition5k.py fetch --limit 100 --side A,C
+    .venv/bin/python scripts/benchmark_nutrition5k.py run --limit 100 --plates-with-side A,C
+    .venv/bin/python scripts/benchmark_nutrition5k.py run --limit 100 --side A,C
+    .venv/bin/python scripts/benchmark_nutrition5k.py compare <first run> <second run>
+
 Plates come in a fixed shuffled order of the split (``--seed``), so a bigger ``--limit``
-extends a smaller one. Every Pass 1 result is saved under a fingerprint of the model, prompts
-and schema, and reused while they stay the same: re-running only pays for new plates.
+extends a smaller one. Every Pass 1 result is saved under a fingerprint of the model, prompts,
+schema and photos, and reused while they stay the same: re-running only pays for new plates.
 Results go to ``.cache/benchmarks/nutrition5k/`` (gitignored). Reads ANTHROPIC_API_KEY and
 USDA_FDC_API_KEY from the repo's .env. Nutrition5k is licensed CC BY 4.0.
 """
@@ -36,7 +45,10 @@ from run_meals import RecordingClient, cost_usd  # same folder: shared usage rec
 
 from nutripal.benchmark import nutrition5k as n5k
 from nutripal.benchmark.scoring import (
+    DishScore,
     baseline_means,
+    compare_runs,
+    format_comparison,
     format_report,
     pass1_without_notes,
     predictions_csv,
@@ -54,31 +66,37 @@ DEFAULT_DATA_DIR = Path("~/data/nutrition5k")
 # Pass 1 on one 640x480 photo: ~2k input and ~0.5-1k output tokens. An upper-end estimate at
 # claude-opus-5-5 list prices; the real cost of every call is recorded.
 EST_USD_PER_DISH = 0.025
+EST_USD_PER_SIDE_PHOTO = 0.003  # a 640x360 still: ~300 more input tokens, a little more output
 
 
-def pass1_fingerprint(model: str) -> str:
-    """Changes whenever Pass 1's model, prompts or schema change, so stale results aren't reused."""
-    blob = json.dumps(
-        [model, prompts.PASS1_SYSTEM, prompts.PASS1_USER, Pass1Output.model_json_schema()],
-        sort_keys=True,
-    )
+def cameras(value: str) -> tuple[str, ...]:
+    """argparse type for a list of side cameras such as "A,C"."""
+    try:
+        return n5k.parse_cameras(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def pass1_fingerprint(model: str, side: tuple[str, ...] = ()) -> str:
+    """Changes whenever Pass 1's model, prompts, schema or photos change, so stale results
+    aren't reused. Overhead-only runs keep the fingerprint they had before side photos."""
+    parts: list[Any] = [
+        model,
+        prompts.PASS1_SYSTEM,
+        prompts.PASS1_USER,
+        Pass1Output.model_json_schema(),
+    ]
+    if side:
+        parts.append(
+            {
+                "side": list(side),
+                "frame": 0,
+                "width": n5k.SIDE_STILL_WIDTH,
+                "jpeg_quality": n5k.JPEG_QUALITY,
+            }
+        )
+    blob = json.dumps(parts, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:12]
-
-
-def pick(
-    data_dir: Path, split: str, seed: int, limit: int, dishes: dict[str, Any]
-) -> tuple[list[str], list[str]]:
-    """The first ``limit`` plates of the split's fixed order with ground truth and a photo,
-    and the known mislabeled plates passed over on the way."""
-    picked, excluded = [], []
-    for dish_id in n5k.shuffled(n5k.read_ids(data_dir / n5k.SPLITS[split]), seed):
-        if len(picked) == limit:
-            break
-        if dish_id in n5k.BAD_LABELS:
-            excluded.append(dish_id)
-        elif dish_id in dishes and (data_dir / n5k.overhead_rgb(dish_id)).exists():
-            picked.append(dish_id)
-    return picked, excluded
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
@@ -87,7 +105,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         for path in (*n5k.DISH_METADATA, *n5k.SPLITS.values()):
             print(f"{n5k.download(path, data_dir, client):<10} {path}")
         order = n5k.shuffled(n5k.read_ids(data_dir / n5k.SPLITS[args.split]), args.seed)
-        outcomes: Counter[str] = Counter()
+        photos: Counter[str] = Counter()
+        stills: Counter[str] = Counter()
         ready = 0
         for dish_id in order:
             if ready == args.limit:
@@ -95,11 +114,21 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             if dish_id in n5k.BAD_LABELS:
                 continue
             outcome = n5k.download(n5k.overhead_rgb(dish_id), data_dir, client)
-            outcomes[outcome] += 1
-            ready += outcome != "missing"
+            photos[outcome] += 1
+            if outcome == "missing":
+                continue
+            complete = True
+            for camera in args.side:
+                result = n5k.ensure_side_still(dish_id, camera, data_dir, client)
+                stills[result] += 1
+                if result in ("missing", "incomplete"):
+                    complete = False
+                    break
+            ready += complete
     size = sum(f.stat().st_size for f in data_dir.rglob("*") if f.is_file())
-    print(f"photos ready: {ready} of {args.limit} ({dict(outcomes)}); {data_dir} holds "
-          f"{size / 1e6:.1f} MB")
+    side = f"; side stills ({', '.join(args.side)}): {dict(stills)}" if args.side else ""
+    print(f"plates ready: {ready} of {args.limit}; overhead photos: {dict(photos)}{side}; "
+          f"{data_dir} holds {size / 1e6:.1f} MB")
     return 0 if ready == args.limit else 1
 
 
@@ -109,24 +138,32 @@ def cmd_run(args: argparse.Namespace) -> int:
     dishes, problems = n5k.load_dishes(data_dir)
     if problems:
         print(f"skipped {len(problems)} unreadable metadata rows, e.g. {problems[0]}")
-    picked, excluded = pick(data_dir, args.split, args.seed, args.limit, dishes)
+    needs = tuple(dict.fromkeys(args.side + args.plates_with_side))
+    picked, excluded = n5k.pick_plates(data_dir, args.split, args.seed, args.limit, dishes, needs)
     for dish_id in excluded:
         print(f"excluded {dish_id}: {n5k.BAD_LABELS[dish_id]}")
     if len(picked) < args.limit:
-        print(f"only {len(picked)} of {args.limit} plates have a local photo; "
-              f"run `fetch --limit {args.limit}` first")
+        side = f" --side {','.join(needs)}" if needs else ""
+        print(f"only {len(picked)} of {args.limit} plates have their photos here; "
+              f"run `fetch --limit {args.limit}{side}` first")
 
+    photos = "overhead" + (f" + side {', '.join(args.side)}" if args.side else "")
+    if needs and not args.side:
+        photos += f" (only plates with side {', '.join(needs)} stills)"
+    est_per_dish = EST_USD_PER_DISH + EST_USD_PER_SIDE_PHOTO * len(args.side)
     model = settings.model_for("pass1")
-    pass1_dir = OUT_ROOT / "pass1" / pass1_fingerprint(model)
+    pass1_dir = OUT_ROOT / "pass1" / pass1_fingerprint(model, args.side)
     to_run = [d for d in picked if not (pass1_dir / f"{d}.json").exists()]
-    print(f"{len(picked)} plates ({args.split} split, seed {args.seed}); Pass 1 on {model}: "
-          f"{len(picked) - len(to_run)} saved results reused, {len(to_run)} new calls, "
-          f"est. ${len(to_run) * EST_USD_PER_DISH:.2f} (budget ${args.budget:.2f})")
+    print(f"{len(picked)} plates ({args.split} split, seed {args.seed}), photos: {photos}; "
+          f"Pass 1 on {model}: {len(picked) - len(to_run)} saved results reused, "
+          f"{len(to_run)} new calls, est. ${len(to_run) * est_per_dish:.2f} "
+          f"(budget ${args.budget:.2f})")
     if args.dry_run or not picked:
         return 0
 
     pass1_dir.mkdir(parents=True, exist_ok=True)
-    run_dir = OUT_ROOT / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    label = f"-side-{''.join(args.side)}" if args.side else ""
+    run_dir = OUT_ROOT / "runs" / (datetime.now().strftime("%Y%m%d-%H%M%S") + label)
     run_dir.mkdir(parents=True)
     client = RecordingClient(make_client(settings))
     db, cache = default_db_and_cache()
@@ -140,17 +177,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         if saved.exists():
             record = json.loads(saved.read_text())
         else:
-            per_dish = max(EST_USD_PER_DISH, spent / new_calls) if new_calls else EST_USD_PER_DISH
+            per_dish = max(est_per_dish, spent / new_calls) if new_calls else est_per_dish
             if spent + per_dish > args.budget:
                 print(f"stopping before {dish_id}: the next plate could pass the "
                       f"${args.budget:.2f} budget (spent ${spent:.2f})")
                 break
+            images = [
+                data_dir / n5k.overhead_rgb(dish_id),
+                *(data_dir / n5k.side_still(dish_id, camera) for camera in args.side),
+            ]
             before = len(client.calls)
             began = time.perf_counter()
             try:
-                pass1 = run_pass1(
-                    [data_dir / n5k.overhead_rgb(dish_id)], settings=settings, client=client
-                )
+                pass1 = run_pass1(images, settings=settings, client=client)
             except Exception as exc:  # one bad plate shouldn't end the run
                 spent += cost_usd(client.calls[before:]) or 0.0
                 new_calls += 1
@@ -165,6 +204,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             record = {
                 "dish_id": dish_id,
                 "model": model,
+                "photos": [str(image.relative_to(data_dir)) for image in images],
                 "pass1": pass1.model_dump(mode="json"),
                 "cost_usd": cost,
                 "seconds": round(time.perf_counter() - began, 1),
@@ -194,6 +234,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         "seed": args.seed,
         "limit": args.limit,
         "model": model,
+        "photos": photos,
+        "side": list(args.side),
+        "plates_with_side": list(needs),
         "pass1_fingerprint": pass1_dir.name,
         "plates_picked": len(picked),
         "cost_usd": round(cost_of_results, 4),
@@ -213,6 +256,42 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if scores else 1
 
 
+def find_run(value: str) -> Path:
+    """A run folder, given as a path or as its name under the runs folder."""
+    path = Path(value).expanduser()
+    if not path.is_dir():
+        path = OUT_ROOT / "runs" / value
+    if not (path / "scores.jsonl").exists():
+        raise SystemExit(f"no run at {value!r}: {path} has no scores.jsonl")
+    return path
+
+
+def load_run(run_dir: Path) -> tuple[dict[str, Any], list[DishScore]]:
+    meta = json.loads((run_dir / "summary.json").read_text())["meta"]
+    lines = (run_dir / "scores.jsonl").read_text().splitlines()
+    return meta, [DishScore.from_dict(json.loads(line)) for line in lines if line.strip()]
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    dir_a, dir_b = find_run(args.run_a), find_run(args.run_b)
+    (meta_a, scores_a), (meta_b, scores_b) = load_run(dir_a), load_run(dir_b)
+    for key in ("model", "split", "seed"):
+        if meta_a.get(key) != meta_b.get(key):
+            print(f"note: the runs differ in {key}: {meta_a.get(key)} vs {meta_b.get(key)}")
+    result = compare_runs(scores_a, scores_b)
+    text = format_comparison(
+        result,
+        f"{meta_a.get('photos', 'overhead')}, run {dir_a.name}",
+        f"{meta_b.get('photos', 'overhead')}, run {dir_b.name}",
+    )
+    out = OUT_ROOT / "comparisons" / f"{dir_a.name}_vs_{dir_b.name}.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text)
+    print(text)
+    print(f"saved to {out.relative_to(REPO)}")
+    return 0 if result["shared"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -222,11 +301,29 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--split", choices=sorted(n5k.SPLITS), default="test")
         cmd.add_argument("--seed", type=int, default=0)
         cmd.add_argument("--limit", type=int, default=20, help="number of plates")
+        cmd.add_argument(
+            "--side",
+            type=cameras,
+            default=(),
+            metavar="CAMERAS",
+            help="side cameras whose stills join the overhead photo, e.g. A,C",
+        )
     run = sub.choices["run"]
     run.add_argument("--dry-run", action="store_true", help="show the plan; no API calls")
     run.add_argument("--budget", type=float, default=1.0, help="max USD of new model calls")
+    run.add_argument(
+        "--plates-with-side",
+        type=cameras,
+        default=(),
+        metavar="CAMERAS",
+        help="only plates that have these side stills, without sending them "
+        "(the overhead-only side of a comparison)",
+    )
+    compare = sub.add_parser("compare", help="compare two runs on the plates they share")
+    compare.add_argument("run_a", help="a run folder, or its name under the runs folder")
+    compare.add_argument("run_b", help="the run to compare it with")
     args = parser.parse_args(argv)
-    return cmd_fetch(args) if args.command == "fetch" else cmd_run(args)
+    return {"fetch": cmd_fetch, "run": cmd_run, "compare": cmd_compare}[args.command](args)
 
 
 if __name__ == "__main__":

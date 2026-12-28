@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from statistics import mean, median
 from typing import Any
@@ -185,6 +185,15 @@ class DishScore:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DishScore:
+        """Rebuild a score saved with ``to_dict``, e.g. a line of a run's scores.jsonl."""
+        values = dict(data)
+        values["mass_range"] = tuple(values["mass_range"])
+        values["kcal_band"] = tuple(values["kcal_band"])
+        values["pairs"] = [ItemPair(**pair) for pair in values.get("pairs", [])]
+        return cls(**values)
 
 
 def score_dish(dish: Dish, pass1: Pass1Output, report: MealReport) -> DishScore:
@@ -421,6 +430,44 @@ def summarize(
     }
 
 
+def sign_test(wins: int, losses: int) -> float | None:
+    """Two-sided sign test: the chance of a split at least this lopsided if neither side were
+    better (ties left out)."""
+    n = wins + losses
+    if not n:
+        return None
+    tail = sum(math.comb(n, k) for k in range(min(wins, losses) + 1)) / 2**n
+    return min(1.0, 2 * tail)
+
+
+def compare_runs(a: Sequence[DishScore], b: Sequence[DishScore]) -> dict[str, Any]:
+    """Two runs on the plates they share: each run's summary, and plate by plate which run's
+    estimate landed closer (e.g. the overhead photo alone vs the same plates with side photos)."""
+    by_id = {s.dish_id: s for s in b}
+    pairs = [(s, by_id[s.dish_id]) for s in a if s.dish_id in by_id]
+    paired = {}
+    for f in ("kcal", "mass"):
+        changes = [
+            abs(y.predicted[f] - y.true[f]) - abs(x.predicted[f] - x.true[f]) for x, y in pairs
+        ]
+        b_closer, a_closer = sum(c < 0 for c in changes), sum(c > 0 for c in changes)
+        paired[f] = {
+            "b_closer": b_closer,
+            "a_closer": a_closer,
+            "ties": len(changes) - b_closer - a_closer,
+            "median_change": _median(changes),
+            "sign_test_p": sign_test(b_closer, a_closer),
+        }
+    return {
+        "shared": len(pairs),
+        "only_a": len(a) - len(pairs),
+        "only_b": len(b) - len(pairs),
+        "a": summarize([x for x, _ in pairs]),
+        "b": summarize([y for _, y in pairs]),
+        "paired": paired,
+    }
+
+
 def predictions_csv(scores: Sequence[DishScore]) -> str:
     """Predictions as Nutrition5k's eval script reads them: dish_id, kcal, mass, fat, carb,
     protein - so its official numbers can be reproduced from this file."""
@@ -457,6 +504,8 @@ def format_report(
         f"Pass 1 on `{meta.get('model', '?')}`. The dataset has no user notes, so Pass 2 is "
         "skipped (it could only copy Pass 1) and the USDA layer scores Pass 1 directly.",
     ]
+    if meta.get("photos"):
+        lines.append(f"Photos per plate: {meta['photos']}.")
     if "cost_usd" in meta:
         lines.append(
             f"Model cost of these results: ${meta['cost_usd']:.2f} "
@@ -559,4 +608,57 @@ def format_report(
         lines += ["", "## Failed plates", ""]
         lines += [f"- {f['dish_id']} ({f['stage']}): {f['error']}" for f in failures]
     lines += ["", "Data: Nutrition5k (Thames et al., CVPR 2021), CC BY 4.0."]
+    return "\n".join(lines) + "\n"
+
+
+def format_comparison(result: dict[str, Any], label_a: str, label_b: str) -> str:
+    """A Markdown report of ``compare_runs``: the two runs side by side on their shared plates."""
+    lines = [f"# Comparison on {result['shared']} shared plates", ""]
+    for name, label, extra in (
+        ("A", label_a, result["only_a"]),
+        ("B", label_b, result["only_b"]),
+    ):
+        note = f" ({extra} more plates not compared)" if extra else ""
+        lines.append(f"- {name}: {label}{note}")
+    if not result["shared"]:
+        return "\n".join(lines) + "\n"
+
+    def accuracy(f: str, key: str, spec: str) -> Callable[[dict[str, Any]], str]:
+        return lambda s: _num(s["accuracy"][f][key], spec, "%")
+
+    def coverage(key: str) -> Callable[[dict[str, Any]], str]:
+        return lambda s: _num(s["coverage"][key], ".0f", "%")
+
+    def calibration(key: str) -> Callable[[dict[str, Any]], str]:
+        return lambda s: _corr(s["calibration"][key])
+
+    rows = [
+        *((f"{f} MAE %", accuracy(f, "mae_pct", ".1f")) for f in FIELDS),
+        *((f"{f} bias %", accuracy(f, "bias_pct", "+.1f")) for f in ("kcal", "mass")),
+        ("Median predicted / true weight", lambda s: _num(s["ratios"]["mass"], ".2f")),
+        ("Items per plate", lambda s: _num(s["pairing"]["items"] / s["dishes"], ".1f")),
+        ("Items paired with a weighed ingredient", lambda s: str(s["pairing"]["paired"])),
+        ("True weight inside the item's gram range", coverage("item_grams")),
+        ("Median range width (share of the estimate)", coverage("item_range_width_pct")),
+        ("True kcal inside the report's kcal band", coverage("dish_kcal")),
+        ("`portion_confidence` vs item gram error", calibration("item_confidence_vs_error")),
+        ("Range width vs item gram error", calibration("item_width_vs_error")),
+        ("Calorie swing vs kcal error", calibration("kcal_swing_vs_kcal_error")),
+    ]
+    lines += ["", "| | A | B |", "|---|---|---|"]
+    lines += [f"| {name} | {cell(result['a'])} | {cell(result['b'])} |" for name, cell in rows]
+    lines += [
+        "",
+        "## Plate by plate",
+        "",
+        "| | B closer | A closer | Ties | Median change in error, B - A | Sign test p |",
+        "|---|---|---|---|---|---|",
+    ]
+    for f in ("kcal", "mass"):
+        p = result["paired"][f]
+        change = _num(p["median_change"], "+.0f", f" {UNITS[f]}")
+        p_value = _num(p["sign_test_p"], ".3f")
+        lines.append(
+            f"| {f} | {p['b_closer']} | {p['a_closer']} | {p['ties']} | {change} | {p_value} |"
+        )
     return "\n".join(lines) + "\n"

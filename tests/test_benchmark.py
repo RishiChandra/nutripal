@@ -5,20 +5,27 @@ Metadata rows follow the documented Nutrition5k layout.
 """
 from __future__ import annotations
 
+import dataclasses
+import json
+
 import httpx
 import pytest
 
 from nutripal.benchmark import nutrition5k as n5k
 from nutripal.benchmark.scoring import (
+    DishScore,
     ItemPair,
     baseline_means,
+    compare_runs,
     correlation,
     food_words,
+    format_comparison,
     format_report,
     pair_items,
     pass1_without_notes,
     predictions_csv,
     score_dish,
+    sign_test,
     spearman,
     summarize,
 )
@@ -131,6 +138,150 @@ def test_download_mirrors_the_bucket_and_skips_files_already_present(tmp_path):
         "/nutrition5k_dataset/nutrition5k_dataset/imagery/realsense_overhead/dish_gone/rgb.png",
     ]
     assert not list(tmp_path.rglob("*.part"))
+
+
+# --- side photos --------------------------------------------------------------------------
+
+
+def test_side_files_never_take_a_name_the_bucket_uses():
+    video = n5k.side_video("dish_1", "A")
+    head, still = n5k.side_head("dish_1", "A"), n5k.side_still("dish_1", "A")
+    assert video == "imagery/side_angles/dish_1/camera_A.h264"
+    assert len({video, head, still}) == 3
+    assert head.startswith("imagery/side_angles/dish_1/")
+    assert still.startswith("imagery/side_angles/dish_1/")
+
+
+def test_parse_cameras():
+    assert n5k.parse_cameras("A,C") == ("A", "C")
+    assert n5k.parse_cameras("c a c") == ("C", "A")
+    for bad in ("", "E", "A,Z"):
+        with pytest.raises(ValueError):
+            n5k.parse_cameras(bad)
+
+
+def test_partial_download_asks_for_a_range_and_keeps_its_own_name(tmp_path):
+    ranges = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ranges.append(request.headers.get("range"))
+        if "ignores_range" in request.url.path:
+            return httpx.Response(200, content=b"0123456789abcdefghij")  # the whole file
+        return httpx.Response(206, content=b"0123456789")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    video, head = n5k.side_video("dish_1", "A"), n5k.side_head("dish_1", "A")
+
+    assert n5k.download(video, tmp_path, client, first_bytes=10, save_as=head) == "downloaded"
+    assert (tmp_path / head).read_bytes() == b"0123456789"
+    assert not (tmp_path / video).exists()  # a partial file never sits under the bucket's name
+    assert ranges == ["bytes=0-9"]
+
+    n5k.download(n5k.side_video("ignores_range", "A"), tmp_path, client, first_bytes=10,
+                 save_as="cut.h264")
+    assert (tmp_path / "cut.h264").read_bytes() == b"0123456789"  # trimmed to what was asked
+
+    with pytest.raises(ValueError):
+        n5k.download(video, tmp_path, client, first_bytes=10)
+
+
+def test_ensure_side_still_fetches_a_longer_head_when_the_first_frame_is_cut_off(
+    tmp_path, monkeypatch
+):
+    video = bytes(range(40))  # stands in for a 40-byte side video
+    ranges = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "dish_gone" in request.url.path:
+            return httpx.Response(404)
+        ranges.append(request.headers["range"])
+        end = int(request.headers["range"].rsplit("-", 1)[1])
+        return httpx.Response(206, content=video[: end + 1])
+
+    def fake_extract(head, still):  # frame 0 counts as whole once 20 bytes are in
+        still.write_bytes(b"jpeg")
+        return 2 if head.stat().st_size >= 20 else 1
+
+    monkeypatch.setattr(n5k, "SIDE_HEAD_BYTES", 10)
+    monkeypatch.setattr(n5k, "extract_still", fake_extract)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    assert n5k.ensure_side_still("dish_1", "A", tmp_path, client) == "downloaded"
+    assert ranges == ["bytes=0-9", "bytes=0-39"]  # 10 bytes cut frame 0 off; 4x is enough
+    assert (tmp_path / n5k.side_still("dish_1", "A")).exists()
+    assert n5k.ensure_side_still("dish_1", "A", tmp_path, client) == "present"
+    assert ranges == ["bytes=0-9", "bytes=0-39"]
+    assert n5k.ensure_side_still("dish_gone", "A", tmp_path, client) == "missing"
+
+
+def test_pick_plates_can_require_side_stills(tmp_path):
+    for name, text in ((n5k.SPLITS["test"], "dish_1\ndish_2\n"),
+                       (n5k.overhead_rgb("dish_1"), "png"),
+                       (n5k.overhead_rgb("dish_2"), "png"),
+                       (n5k.side_still("dish_2", "A"), "jpeg"),
+                       (n5k.side_still("dish_2", "C"), "jpeg")):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    dishes, _ = n5k.parse_dish_metadata(ROWS)
+
+    picked, _ = n5k.pick_plates(tmp_path, "test", 0, 5, dishes)
+    assert sorted(picked) == ["dish_1", "dish_2"]
+    assert n5k.pick_plates(tmp_path, "test", 0, 5, dishes, ("A", "C"))[0] == ["dish_2"]
+
+
+def write_test_video(path, frames=3, width=64, height=48):
+    """A raw H.264 video whose top half is white and bottom half black, as a camera filmed it.
+    Returns the size of each encoded frame."""
+    av = pytest.importorskip("av")
+    try:
+        av.codec.Codec("libx264", "w")
+    except Exception:
+        pytest.skip("this PyAV build can't encode H.264")
+    sizes = []
+    with av.open(str(path), mode="w", format="h264") as out:
+        stream = out.add_stream("libx264", rate=10)
+        stream.codec_context.width, stream.codec_context.height = width, height
+        stream.codec_context.pix_fmt = "yuv420p"
+        for index in range(frames):
+            frame = av.VideoFrame(width, height, "yuv420p")
+            for plane, (top, bottom) in zip(frame.planes, [(235, 16), (128, 128), (128, 128)],
+                                            strict=True):
+                plane.update(b"".join(
+                    bytes([top if row < plane.height // 2 else bottom]) * plane.line_size
+                    for row in range(plane.height)
+                ))
+            frame.pts = index
+            for packet in stream.encode(frame):
+                sizes.append(packet.size)
+                out.mux(packet)
+        for packet in stream.encode(None):
+            sizes.append(packet.size)
+            out.mux(packet)
+    return sizes
+
+
+def test_extract_still_turns_the_side_camera_frame_upright(tmp_path):
+    video = tmp_path / "camera_A.h264"
+    sizes = write_test_video(video)
+    av = pytest.importorskip("av")
+    still = tmp_path / "still.jpg"
+
+    assert n5k.extract_still(video, still, width=32) == 2  # a second frame: frame 0 is whole
+
+    with av.open(str(still)) as container:
+        frame = next(container.decode(video=0)).reformat(format="gray")
+    assert (frame.width, frame.height) == (32, 24)
+    plane = frame.planes[0]
+    pixels = bytes(plane)
+    rows = [pixels[r * plane.line_size: r * plane.line_size + frame.width]
+            for r in range(frame.height)]
+    top = sum(map(sum, rows[:6])) / (6 * frame.width)
+    bottom = sum(map(sum, rows[-6:])) / (6 * frame.width)
+    assert top < 60 and bottom > 200  # the camera's upside-down picture is turned over
+
+    cut = tmp_path / "cut.h264"
+    cut.write_bytes(video.read_bytes()[: sizes[0] // 2])  # ends halfway through frame 0
+    assert n5k.extract_still(cut, tmp_path / "cut.jpg") < 2
 
 
 # --- pairing ------------------------------------------------------------------------------
@@ -281,10 +432,59 @@ def test_format_report_handles_a_tiny_run():
     pass1 = make_pass1(("white rice", "white rice cooked", 50, 40, 80, 0.5))
     scores = [score_dish(dishes["dish_2"], pass1, report_for(pass1))]
     meta = {"split": "test", "seed": 0, "model": "claude-opus-5-5", "cost_usd": 0.02,
-            "spent_usd": 0.02, "failures": [{"dish_id": "dish_9", "stage": "pass1",
-                                             "error": "PassError: refused"}]}
+            "spent_usd": 0.02, "photos": "overhead + side A, C",
+            "failures": [{"dish_id": "dish_9", "stage": "pass1", "error": "PassError: refused"}]}
     report = format_report(summarize(scores), meta, scores)
+    assert "Photos per plate: overhead + side A, C." in report
     assert "| kcal (kcal) | 135 |" in report
     assert "n/a (n = 1)" in report  # too few points for a correlation
     assert "dish_9 (pass1): PassError: refused" in report
     assert format_report({"dishes": 0}, meta, []).startswith("# Nutrition5k benchmark: 0 plates")
+
+
+# --- comparing runs -----------------------------------------------------------------------
+
+
+def test_dish_score_survives_a_round_trip_through_json():
+    dishes, _ = n5k.parse_dish_metadata(ROWS)
+    pass1 = make_pass1(("white rice", "white rice cooked", 150, 100, 200, 0.6),
+                       ("chicken", "chicken breast", 100, 80, 120, 0.8))
+    score = score_dish(dishes["dish_1"], pass1, report_for(pass1))
+    assert DishScore.from_dict(json.loads(json.dumps(score.to_dict()))) == score
+
+
+def test_sign_test():
+    assert sign_test(10, 0) == pytest.approx(2 / 1024)
+    assert sign_test(7, 3) == pytest.approx(2 * (1 + 10 + 45 + 120) / 1024)
+    assert sign_test(5, 5) == 1.0
+    assert sign_test(0, 0) is None
+
+
+def test_compare_runs_counts_the_plates_each_run_got_closer_on():
+    dishes, _ = n5k.parse_dish_metadata(ROWS)  # dish_1: 250 g, 360 kcal; dish_2: 100 g, 200 kcal
+
+    def scored(dish_id, rice_grams):  # rice is 1.3 kcal/g in the fake DB
+        pass1 = make_pass1(("white rice", "white rice cooked", rice_grams, rice_grams * 0.8,
+                            rice_grams * 1.2, 0.5))
+        return score_dish(dishes[dish_id], pass1, report_for(pass1))
+
+    overhead = [scored("dish_1", 400), scored("dish_2", 150)]
+    overhead.append(dataclasses.replace(overhead[1], dish_id="dish_3"))  # only in this run
+    with_side = [scored("dish_1", 260), scored("dish_2", 120)]
+    result = compare_runs(overhead, with_side)
+
+    assert (result["shared"], result["only_a"], result["only_b"]) == (2, 1, 0)
+    assert result["a"]["dishes"] == result["b"]["dishes"] == 2
+    # Weight: 150 -> 10 g off on dish_1, 50 -> 20 g off on dish_2; both closer with side photos.
+    assert result["paired"]["mass"] == {"b_closer": 2, "a_closer": 0, "ties": 0,
+                                        "median_change": -85.0, "sign_test_p": 0.5}
+    # Calories: dish_1 160 -> 22 kcal off, but dish_2 5 -> 44 kcal off.
+    kcal = result["paired"]["kcal"]
+    assert (kcal["b_closer"], kcal["a_closer"], kcal["sign_test_p"]) == (1, 1, 1.0)
+
+    text = format_comparison(result, "overhead", "overhead + side A, C")
+    assert text.startswith("# Comparison on 2 shared plates")
+    assert "- A: overhead (1 more plates not compared)" in text
+    assert "| mass | 2 | 0 | 0 | -85 g | 0.500 |" in text
+    assert "| mass MAE % |" in text
+    assert format_comparison(compare_runs(overhead[:1], with_side[1:]), "a", "b").count("|") == 0
