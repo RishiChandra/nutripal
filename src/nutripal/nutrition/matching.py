@@ -24,10 +24,17 @@ It is token overlap, adjusted for how USDA describes foods
   entry that names the food first and the brand after ("Kefir, lowfat, strawberry, LIFEWAY")
   is that food, analyzed from one brand's product: only the brand cut above applies.
 - the food itself: USDA names the food first, so an entry's first phrase says what it is
-  ("Salad dressing, caesar dressing" is a dressing). An entry for the query's "with" part
-  ("caesar salad with dressing"), for the first noun of a plural compound whose second noun
-  it lacks ("Cherries, raw" for "cherry tomatoes"), or for a part of the food ("Topping from
-  cheese pizza" for a cheese pizza) is a different food: its score is cut hard.
+  ("Salad dressing, caesar dressing" is a dressing). An entry for a different food than the
+  query's has its score cut hard. It may be:
+  - the query's "with" part ("caesar salad with dressing"), or what the query says the food is
+    without ("salad, tossed, without dressing");
+  - the first noun of a plural compound whose second noun it lacks ("Cherries, raw" for
+    "cherry tomatoes"), or a plural compound made from the query's food ("Snacks, bagel chips"
+    for "bagel, plain"): such a compound names its second noun;
+  - a part of the food: "Topping from cheese pizza" for a cheese pizza, or the skin or fat that
+    SR Legacy lists on its own ("Chicken, skin (drumsticks and thighs)", "Pork, fresh,
+    separable fat") for the meat as eaten ("meat and skin", "separable lean and fat"), unless
+    the query asks for that part ("chicken skin").
 - the first word: Pass 1 writes ``db_query`` in USDA order too ("bagel, cheese topped"), so its
   first word is the food. :func:`leading_food` reads it and :func:`names_food_first` checks an
   entry for it; the client cuts entries that fail ("Pretzels, soft, topped with cheese"), but
@@ -48,8 +55,9 @@ RAW_COOKED_CONFLICT = 0.6  # asked for cooked, got raw (or the reverse)
 UNREQUESTED_FAT = 0.75  # fried/breaded/battered when the query didn't say so
 UNREQUESTED_BRAND = 0.9  # e.g. "APPLEBEE'S, french fries" for "french fries"
 ACCOMPANIMENT = 0.4  # the "with" part: "Salad dressing" for "caesar salad with dressing"
-COMPOUND_MODIFIER = 0.4  # the modifier: "Cherries, raw" for "cherry tomatoes"
-PART_OF = 0.4  # the part: "Topping from cheese pizza" for "pizza, cheese"
+COMPOUND_MODIFIER = 0.4  # "Cherries, raw" for "cherry tomatoes", "bagel chips" for "bagel"
+PART_OF = 0.4  # "Topping from cheese pizza" for "pizza, cheese", "Pork, separable fat" for pork
+EXCLUDED = 0.4  # what the query is without: "Salad dressing" for "salad, without dressing"
 FIRST_WORD_MISMATCH = 0.5  # "Pretzels, soft, topped with cheese" for "bagel, cheese topped"
 SPECIAL_VERSION = 0.7  # "CRACKER BARREL, grilled sirloin steak", when a plain entry competes
 
@@ -70,6 +78,8 @@ _NOT_BRANDS = frozenset({"NFS", "NS", "USDA", "BBQ"})
 _WITH = re.compile(r"\bwith\b")
 _FROM = re.compile(r"\bfrom\b")
 _COORDINATION = re.compile(r"[,/&]|\band\b|\bor\b")
+_ABSENT = re.compile(r"\b(?:without|no|not)\b([^,;]*)")  # the absent things _IGNORED drops
+_PARENTHETICAL = re.compile(r"\([^)]*\)")
 
 
 def _stem(word: str) -> str:
@@ -129,6 +139,10 @@ FATTY = _vocab("battered", "batter", "breaded", "crispy", "fried", "fritter", "t
 # formula". Not "baby" alone: "Spinach, baby" and baby carrots are ordinary food.
 FOR_BABIES = _vocab("babyfood", "infant", "toddler")
 _ASKS_FOR_BABIES = FOR_BABIES | _vocab("baby")  # a query for "baby food, applesauce"
+# Parts SR Legacy lists apart from the food as eaten ("Pork, fresh, separable fat", "Chicken,
+# skin (drumsticks and thighs)"), and the words it marks one with ("composite of separable fat").
+PARTS = _vocab("fat", "skin")
+_PART_MARKS = frozenset({"separable", "rendered", "composite", "of"})
 _GENERIC_COOKED = _stem("cooked")
 _PLAUSIBLE_UNASKED = COOKED | {_stem("raw")}  # cheap when the query says nothing about prep
 _NOT_FOOD_NOUNS = QUALIFIERS | SHAPES | COOKED | RAW
@@ -157,6 +171,30 @@ def _part_of(description: str) -> tuple[set[str], set[str]] | None:
         return None
     piece_words, whole_words = set(_words(piece)), set(_words(whole[0]))
     return (piece_words, whole_words) if piece_words and whole_words else None
+
+
+def _listed_part(text: str | None) -> str | None:
+    """The part a later phrase names on its own, the way SR Legacy lists a food's skin or fat
+    apart from it: "fat" for "Pork, fresh, separable fat, cooked", "skin" for "Chicken, skin
+    (drumsticks and thighs), raw" or "Chicken, broilers or fryers, skin only, roasted".
+
+    None when the part comes with the food ("meat and skin", "separable lean and fat", "with
+    skin", "skin not eaten", "skin-on") or measures it ("reduced fat", "2% fat"). The first
+    phrase is the food's own name: "Animal fat, bacon grease" is a fat in its own right.
+    """
+    for phrase in _PARENTHETICAL.sub(" ", (text or "").lower()).split(",")[1:]:
+        phrase = _FROM.split(_WITH.split(phrase, maxsplit=1)[0], maxsplit=1)[0]  # "skin from"
+        tokens = [token for token in _NON_WORD.split(phrase) if token]
+        while tokens and tokens[-1] == "only":
+            tokens.pop()
+        if tokens and _stem(tokens[-1]) in PARTS and set(tokens[:-1]) <= _PART_MARKS:
+            return _stem(tokens[-1])
+    return None
+
+
+def _absent(query: str) -> set[str]:
+    """What the query says the food is without: {"dressing"} for "salad, without dressing"."""
+    return {word for clause in _ABSENT.findall(query.lower()) for word in _words(clause)}
 
 
 def _compounds(text: str) -> list[tuple[str, str]]:
@@ -322,8 +360,24 @@ def relevance(
             score *= ACCOMPANIMENT
         if any(head == first and second not in have for first, second in _compounds(main)):
             score *= COMPOUND_MODIFIER
+        if head in _absent(query) - core:
+            score *= EXCLUDED
+    # The compound rule the other way round: "Snacks, bagel chips" names chips made from the
+    # query's food, as "cherry tomatoes" names tomatoes.
+    lead = leading_food(query)
+    if lead is not None and any(
+        first == lead and second not in asked
+        for phrase in description.lower().split(",", 2)[:2]
+        for first, second in _compounds(_WITH.split(phrase, maxsplit=1)[0])
+    ):
+        score *= COMPOUND_MODIFIER
     part = _part_of(description)
     if part is not None and core & part[1] and not core & part[0]:
+        score *= PART_OF
+    # Skin or fat that SR Legacy lists on its own is a part, unless the query asks for it in a
+    # later phrase ("chicken, skin") or as its food ("chicken skin", "pork fat").
+    listed = _listed_part(description)
+    if listed is not None and listed not in {_listed_part(query), _head(query or "")}:
         score *= PART_OF
     return score
 

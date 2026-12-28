@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 
+from nutripal.nutrition import matching
 from nutripal.nutrition.matching import (
     leading_food,
     match_score,
@@ -162,6 +163,95 @@ def test_an_entry_for_part_of_the_food_is_a_different_food():
     assert relevance("orange juice", "Orange juice, from concentrate") == relevance(
         "orange juice", "Orange juice, concentrate"
     )
+
+
+def test_skin_or_fat_listed_on_its_own_is_a_part_of_the_food():
+    # The 100-plate run's misses: SR Legacy lists pork's fat and chicken's skin on their own,
+    # and they beat the meat as eaten (626 and 443 kcal/100 g, against 239 and 191).
+    pork = [
+        "Pork, fresh, separable fat, cooked",
+        "Pork, fresh, loin, whole, separable lean and fat, cooked, braised",
+    ]
+    assert best("pork, cooked", pork, prep="braised/pan-fried") == pork[1]
+    chicken = [
+        "Chicken, skin (drumsticks and thighs), cooked, braised",
+        "Chicken, broilers or fryers, drumstick, meat and skin, cooked, roasted",
+    ]
+    query = "chicken, drumstick and thigh, meat and skin, cooked"
+    assert best(query, chicken, prep="cooked, boiled or baked, skin partly on") == chicken[1]
+    assert best("chicken drumstick roasted with skin", chicken, prep="roasted") == chicken[1]
+    # Asked for the part itself, it is the right entry.
+    assert best("pork fat", pork) == pork[0]
+    assert best("chicken, skin, braised", chicken) == chicken[0]
+
+
+@pytest.mark.parametrize(
+    ("query", "description", "cut"),
+    [
+        ("pork, cooked", "Pork, bacon, rendered fat, cooked", True),
+        ("pork, cooked", "Pork, fresh, composite of separable fat, with added solution, cooked",
+         True),
+        ("chicken, roasted", "Chicken, broilers or fryers, skin only, cooked, roasted", True),
+        ("turkey, roasted",
+         "Turkey, skin from whole, (light and dark), with added solution, roasted", True),
+        ("potatoes, baked, with skin", "Potatoes, baked, skin, without salt", True),
+        ("chicken thigh, skin-on", "Chicken, skin (drumsticks and thighs), cooked, roasted", True),
+        # Asked for as the query's food, or in a later phrase.
+        ("chicken skin", "Chicken, skin (drumsticks and thighs), cooked, roasted", False),
+        ("potato skins", "Potatoes, baked, skin, without salt", False),
+        ("pork, separable fat", "Pork, fresh, separable fat, cooked", False),
+        # The part with the food, or how much fat the food has, is the food itself.
+        ("pork loin", "Pork, fresh, loin, whole, separable lean and fat, cooked, roasted", False),
+        ("chicken drumstick",
+         "Chicken, broilers or fryers, drumstick, meat and skin, cooked, roasted", False),
+        ("chicken leg",
+         "Chicken leg, drumstick and thigh, baked or broiled, skin not eaten", False),
+        ("apple", "Apples, fuji, with skin, raw", False),
+        ("sweet potato", "Sweet potato, cooked, baked in skin, flesh, without salt", False),
+        ("ground beef", "Beef, ground, 80% lean meat / 20% fat, patty, cooked, broiled", False),
+        ("greek yogurt", "Yogurt, Greek, 2% fat, mango, CHOBANI", False),
+        ("milk", "Milk, reduced fat (2%)", False),
+        # A food named for the part is that food: bacon grease is a fat.
+        ("bacon grease", "Animal fat, bacon grease", False),
+    ],
+)
+def test_which_skin_or_fat_counts_as_a_part(monkeypatch, query, description, cut):
+    score = relevance(query, description)
+    monkeypatch.setattr(matching, "PART_OF", 1.0)  # the same score without the part cut
+    assert (score < relevance(query, description)) is cut
+
+
+def test_an_entry_for_what_the_query_is_without_is_a_different_food():
+    # The 100-plate run's tossed salad matched green goddess dressing (427 kcal/100 g): the
+    # "without dressing" is dropped before matching, so the dressing shared "salad" and "green".
+    salad = ["Salad dressing, green goddess, regular", "Greek Salad, no dressing"]
+    query = "salad, tossed, green, without dressing"
+    assert best(query, salad, prep="raw") == salad[1]
+    assert match_score(query, salad[0], prep="raw") < 0.2
+    assert best("salad, tossed, no dressing", salad, prep="raw") == salad[1]
+    # Without the "without", the dressing is still the right entry for a dressing.
+    assert best("salad dressing, green goddess", salad) == salad[0]
+    # Only an entry for the thing left out is cut, not the food without it.
+    broccoli = "Broccoli, cooked, boiled, drained, without salt"
+    assert relevance(broccoli, broccoli, prep="steamed") == relevance(
+        "broccoli, cooked, boiled, drained", broccoli, prep="steamed"
+    )
+    assert relevance("salad, no dressing", "Cobb salad, no dressing") == relevance(
+        "salad", "Cobb salad, no dressing"
+    )
+
+
+def test_a_compound_made_from_the_food_is_a_different_food():
+    # The 100-plate run's toasted bagel matched bagel chips (451 kcal/100 g): they tied a
+    # cinnamon-raisin bagel at 0.44 and came first in FDC's order. Bagel chips are chips.
+    bagel = ["Snacks, bagel chips, plain", "Bagels, cinnamon-raisin, toasted"]
+    assert best("bagel, plain, toasted", bagel, prep="toasted") == bagel[1]
+    assert best("bagel, plain", ["Bagel chips", "Bagel"]) == "Bagel"
+    # Asked for the chips, in either word order, they are the right entry.
+    assert best("bagel chips", bagel) == bagel[0]
+    assert best("chips, bagel", bagel) == bagel[0]
+    # A compound the query names is its food.
+    assert match_score("green beans, cooked", "Green beans, NS as to form, cooked") == 1.0
 
 
 @pytest.mark.parametrize(
