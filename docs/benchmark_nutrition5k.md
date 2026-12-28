@@ -215,7 +215,8 @@ other plate moved:
 
 100 test plates: the first 100 in the seed-0 order of `depth_test` that have side videos from
 cameras A and C. Pass 1 on `claude-opus-5-5` at medium effort, through the Batch API, scored
-with the matcher as of `88589aa`. The average plate has 246 kcal and 194 g; the largest miss
+with the matcher as of `88589aa` (re-scored with four USDA misses fixed at the end of this
+section). The average plate has 246 kcal and 194 g; the largest miss
 is 8% of all calorie error, so no single plate dominates as in the pilot. All three runs took
 under 10 minutes and $2.95 in all:
 
@@ -243,14 +244,18 @@ weight falls inside Pass 1's range only 56% of the time, not the 80% the prompt 
 - **Portion size is still the main error.** Median predicted/true is 1.21 for weight and 1.00
   for kcal per gram (pilot: 1.27 and 0.99). Loose foods are still overestimated, e.g. a few
   spinach leaves weighed at 5 g and estimated at 25 g.
-- **The worst calorie misses are USDA matches again.** "pork, cooked" and "pork, pulled,
+- **The worst calorie misses were USDA matches again.** "pork, cooked" and "pork, pulled,
   cooked" matched *Pork, fresh, separable fat, cooked* (626 kcal/100 g, the first at match
   confidence 0.92); "chicken, drumstick and thigh, meat and skin" matched *Chicken, skin
   (drumsticks and thighs)* (443); "salad, tossed, green, without dressing" matched *green
-  goddess dressing* (427). Those three plates carry 21% of all calorie error. They are entries
-  for part of a food or for what the query left out, in SR Legacy's wording, which the "X from
-  Y" rule doesn't cover. Grams, ranges and confidence don't depend on the match, so the
-  uncertainty results below stand either way.
+  goddess dressing* (427). Those three plates carried 21% of all calorie error. A fourth plate's
+  "bagel, plain, toasted" matched *bagel chips* (451). The entries are a part of the food, what
+  the query left out, or a snack made from the food, which the matcher's rules didn't cover
+  then. It now cuts all three kinds: re-scored, kcal MAE falls from 39% to 33%, and 7 of the 10
+  largest misses left are mainly portion errors (see "Re-scored with the four USDA misses
+  fixed" below).
+  Grams, ranges and confidence don't depend on the match, so the uncertainty results below
+  stand either way.
 
 ### Does the uncertainty mean anything?
 
@@ -347,6 +352,61 @@ answered properly:
 The six suggested changes below did what they were meant to: a smaller overestimate, wider
 ranges that cover more, and a confidence scale used across its range. Weight is clearly better;
 calories are better on average but not plate by plate. The ranges still fall short of 80%.
+
+### Re-scored with the four USDA misses fixed (2026-12-27)
+
+The matcher in `99b6dea` cuts the three kinds of entry behind the four misses: skin or fat that
+SR Legacy lists apart from the food (*Pork, fresh, separable fat*), an entry for what the query
+says the food is without (*Salad dressing* for "salad, without dressing"), and a plural compound
+made from the query's food (*bagel chips* for "bagel"). Of the 571 distinct lookups in the three
+runs, 9 changed their match: the five miss queries and four rewordings of them. Re-scoring the
+saved Pass 1 answers cost nothing. It moved 4 plates in the overhead run, 3 with side photos and
+2 with the pilot's prompt, each closer to the truth; every other plate scored the same. Weights,
+ranges and confidence don't depend on the match and are unchanged, so only these rows move:
+
+| Before → after | Overhead | Overhead + side | Pilot's prompt (80 plates) |
+|---|---|---|---|
+| kcal MAE % | 38.8% → 32.7% | 36.8% → 34.0% | 51.2% → 47.2% |
+| kcal bias % | +14.3% → +8.2% | +19.8% → +17.1% | +31.1% → +27.1% |
+| fat MAE % (bias %) | 57.6% (+11.1%) → 41.9% (-4.6%) | 50.8% (+10.9%) → 44.1% (+4.2%) | 68.8% (+26.3%) → 58.6% (+16.1%) |
+| carb MAE % (bias %) | 41.1% (+18.8%) → 41.2% (+18.8%) | 41.9% (+30.6%) → 42.0% (+30.4%) | 45.7% (+28.8%) → 45.7% (+28.8%) |
+| protein MAE % (bias %) | 43.1% (+2.7%) → 40.7% (+5.0%) | 37.1% (+9.5%) → 37.3% (+10.4%) | 47.4% (+24.4%) → 47.8% (+26.2%) |
+| True kcal inside the report's kcal band | 64% → 67% | 57% → 58% | 52% → 52% |
+| Calorie swing vs kcal error | ρ = +0.69 → +0.67 | ρ = +0.71 → +0.71 | ρ = +0.65 → +0.64 |
+| A fixed ±% band vs kcal error | ρ = +0.66 → +0.64 | ρ = +0.66 → +0.66 | ρ = +0.63 → +0.61 |
+| Swing vs kcal error as fractions of the plate | ρ = +0.41 → +0.43 | ρ = +0.28 → +0.28 | ρ = +0.24 → +0.26 |
+| Plates closer / further | 4 / 0 | 3 / 0 | 2 / 0 |
+
+- **Fat moved most**, since three of the four wrong entries were mostly fat: in the overhead
+  run fat MAE fell 16 points and its bias went slightly negative. Calories fell 6 points.
+- **The bad matches no longer dominate.** In the overhead run the three bad-match plates carried
+  21% of all calorie error; now they carry 7%, and no plate carries more than 5.5% (was 8.4%).
+  Of the 10 largest misses left, 7 are mainly portion errors.
+- **What the misses match now**, against the gate's identity threshold of 0.7 match confidence:
+  - the drumstick and thigh: *Chicken, broilers or fryers, drumstick, meat and skin, cooked,
+    roasted* (191 kcal/100 g, 0.83), the right food;
+  - the bagel: *Bagels, cinnamon-raisin, toasted* (294, 0.44). The plain toasted bagel (287)
+    loses to it by 0.01 for its long name, so the calories are near right, and 0.44 is low
+    enough for the gate to ask;
+  - the salad: *Cobb salad, no dressing* (93, 0.27), still several times as dense as greens;
+    FDC's results for the query hold no plain green salad. At 0.27 the gate can ask what it is;
+  - plain and pulled pork: *Bratwurst, pork, cooked* (333; 0.80 for "pork, cooked", 0.53
+    pulled). Its density sits among the whole cooked cuts' (239-397), but it is still the wrong
+    food, and at 0.80 the gate won't ask. The first-word rule lets an entry through that names
+    the food second, as category entries need ("Nuts, almonds"), so it can't tell a sausage
+    made of pork from pork.
+- **Side photos now trail on calories too**, though not significantly plate by plate. The
+  overhead photo alone has 32.7% kcal MAE against 34.0% with side photos, 67% kcal band
+  coverage against 58%, and is closer on 51 plates against 42 (7 ties, p = 0.41; before, 50
+  against 43, p = 0.53). The side run's earlier calorie lead came from the bad matches, which
+  cost the overhead run more.
+- **The revised prompt's lead over the pilot's widens.** On the 80 plates: 32.7% kcal MAE
+  against 47.2% (was 39.2% against 51.2%), 66% kcal band coverage against 52%, closer on 42
+  plates against 32 (6 ties, p = 0.30; was 41 against 34, p = 0.49). Weight is as before.
+
+The verdict stands: the calorie swing still tracks the calorie error (ρ = +0.67), also as a
+fraction of the plate (+0.43), and the gram ranges still hold the true weight only 56% of the
+time.
 
 ## Suggested Pass 1 changes
 

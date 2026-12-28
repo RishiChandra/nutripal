@@ -52,7 +52,7 @@ pytest
   (done)
 - Phase 2 - the three model passes + pipeline, `analyze_meal` (done; run live on two stock
   images, real meal photos still to come)
-- Phase 3 - Nutrition5k benchmark harness (done; on 100 plates the calorie error is 39%, against
+- Phase 3 - Nutrition5k benchmark harness (done; on 100 plates the calorie error is 33%, against
   65% for always guessing the average plate; see
   [`docs/benchmark_nutrition5k.md`](docs/benchmark_nutrition5k.md))
 - Phase 4 - compiler agent (not started)
