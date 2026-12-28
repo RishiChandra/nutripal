@@ -57,8 +57,9 @@ also says how much of the true weight the pairs cover.
 - `fetch` copies the metadata (~2.5 MB) and one photo per plate (~0.42 MB each) from Google's
   public bucket into `~/data/nutrition5k` (`--data-dir`). Keep the data outside the repo.
 - `run` sends Pass 1 to Claude through the Message Batches API, at half the list price: about
-  1.5-2 cents a plate on `claude-opus-5-5`. It won't submit more plates than `--budget` (default
-  $1) covers. USDA lookups are free and cached.
+  1 cent a plate on `claude-opus-5-5` (1.2 cents with two side photos), as measured on 100
+  plates. It won't submit more plates than `--budget` (default $1) covers, priced at an upper
+  estimate of 1.75 cents a plate. USDA lookups are free and cached.
 - A batch usually finishes within an hour, always within 24 hours. `run` waits and then scores
   (`--wait-minutes` stops waiting sooner). Interrupting is safe: the batch is recorded as soon as
   it is submitted, and the same command collects it later without paying again.
@@ -210,6 +211,143 @@ other plate moved:
   tell its head noun apart without breaking category entries like "Beverages, coffee". The fix
   there is suggestion 6 below.
 
+## 100-plate results (2026-12-27)
+
+100 test plates: the first 100 in the seed-0 order of `depth_test` that have side videos from
+cameras A and C. Pass 1 on `claude-opus-5-5` at medium effort, through the Batch API, scored
+with the matcher as of `88589aa`. The average plate has 246 kcal and 194 g; the largest miss
+is 8% of all calorie error, so no single plate dominates as in the pilot. All three runs took
+under 10 minutes and $2.95 in all:
+
+| Run | Photos | Prompt | Cost |
+|---|---|---|---|
+| Overhead | overhead | current | $0.94 (98 new plates) |
+| Side | overhead + side A, C | current | $1.16 |
+| Pilot prompt | overhead | the pilot's (`--prompt pilot`) | $0.85 (98 new plates, 1 failed) |
+
+**Verdict: Pass 1's uncertainty is a usable signal for the gate's ranking, but its ranges are
+too narrow to read as intervals.** Confidence and range width both track the real gram error,
+and the calorie swing tracks the calorie error beyond what plate size explains. But the true
+weight falls inside Pass 1's range only 56% of the time, not the 80% the prompt asks for.
+
+### Accuracy (current prompt, overhead photo)
+
+| | MAE | MAE % | Bias % | Mean-guess MAE % |
+|---|---|---|---|---|
+| kcal | 95 kcal | 39% | +14% | 65% |
+| weight | 62 g | 32% | +18% | 53% |
+| fat | 7 g | 58% | +11% | 87% |
+| carb | 9 g | 41% | +19% | 65% |
+| protein | 7 g | 43% | +3% | 89% |
+
+- **Portion size is still the main error.** Median predicted/true is 1.21 for weight and 1.00
+  for kcal per gram (pilot: 1.27 and 0.99). Loose foods are still overestimated, e.g. a few
+  spinach leaves weighed at 5 g and estimated at 25 g.
+- **The worst calorie misses are USDA matches again.** "pork, cooked" and "pork, pulled,
+  cooked" matched *Pork, fresh, separable fat, cooked* (626 kcal/100 g, the first at match
+  confidence 0.92); "chicken, drumstick and thigh, meat and skin" matched *Chicken, skin
+  (drumsticks and thighs)* (443); "salad, tossed, green, without dressing" matched *green
+  goddess dressing* (427). Those three plates carry 21% of all calorie error. They are entries
+  for part of a food or for what the query left out, in SR Legacy's wording, which the "X from
+  Y" rule doesn't cover. Grams, ranges and confidence don't depend on the match, so the
+  uncertainty results below stand either way.
+
+### Does the uncertainty mean anything?
+
+| Check | Pilot (19 plates) | Now (100 plates) |
+|---|---|---|
+| True item weight inside Pass 1's range | 61% (ranges 64% of the estimate wide) | 56% of 158 paired items (86% wide) |
+| True plate weight inside the summed range | 74% | 75% |
+| True kcal inside the report's kcal band | 63% | 64% |
+| `portion_confidence` vs item gram error | ρ = -0.31 (p = 0.08) | ρ = -0.28 (p < 0.01) |
+| Range width vs item gram error | ρ = +0.08 (p = 0.64) | ρ = +0.40 (p < 0.01) |
+| Plate confidence vs plate weight error | ρ = -0.09 (p = 0.72) | ρ = -0.14 (p = 0.15) |
+| Calorie swing vs kcal error | ρ = +0.86 | ρ = +0.69 |
+| A fixed ±% band (the estimate alone) vs kcal error | ρ = +0.93 | ρ = +0.66 |
+| Swing vs kcal error as fractions of the plate (size removed) | ρ = -0.46 (p = 0.05) | ρ = +0.41 (p < 0.01) |
+
+The pilot column is the pilot re-scored with today's matcher.
+
+| `portion_confidence` | The prompt's promise | Items | Median gram error | True weight in range |
+|---|---|---|---|---|
+| below 0.4 | guessing | 27 | 79% | 56% |
+| 0.4-0.7 | could be off by ~50% | 113 | 45% | 54% |
+| 0.7-0.9 | minor ambiguity | 18 | 21% | 67% |
+| 0.9 and up | textbook-clear | 0 | | |
+
+- **The confidence scale means what it says.** Median gram error falls from 79% below 0.4, to
+  45% at 0.4-0.7 (the prompt promises "off by ~50%"), to 21% at 0.7-0.9. The pilot put 29 of
+  33 items at 0.4-0.7; the revised prompt uses the whole scale except the top.
+- **Wider ranges go with bigger errors** (ρ = +0.40). The pilot's +0.08 was too few plates:
+  the pilot's own prompt also shows +0.40 on these plates.
+- **The calorie swing points at uncertain plates, not just big ones.** As fractions of the
+  plate, swing and kcal error correlate at ρ = +0.41 (p < 0.01). That holds at +0.41 without
+  the three bad-match plates, whose wrong densities inflate both. In the pilot this was
+  negative. The gate's swing ranking therefore carries information beyond plate size.
+- **The ranges are too narrow.** They hold the true weight 56% of the time. Reaching 80% would
+  take ranges about 1.75x wider in log terms, partly because the estimates run ~20% high and
+  leave the truth below the low end. Until that's fixed, the gate shouldn't treat a range as
+  an 80% interval, only as a ranking signal.
+- **Plate-level confidence carries no signal** (ρ = -0.14, p = 0.15).
+
+### Side photos don't help yet
+
+The same prompt with two side stills added (camera A from high up, C from low), against the
+overhead photo alone, on the same 100 plates:
+
+| | Overhead | Overhead + side |
+|---|---|---|
+| kcal MAE % | 38.8% | 36.8% |
+| weight MAE % | 31.7% | 33.9% |
+| weight bias % | +18.4% | +23.4% |
+| Median predicted / true weight | 1.21 | 1.28 |
+| Items per plate | 3.1 | 3.3 |
+| True weight inside the item's gram range | 56% | 49% |
+| True kcal inside the report's kcal band | 64% | 57% |
+
+| Plate by plate | Side closer | Overhead closer | Ties | Sign test p |
+|---|---|---|---|---|
+| kcal | 43 | 50 | 7 | 0.53 |
+| weight | 37 | 54 | 9 | 0.09 |
+
+- With side photos, Pass 1 listed more items on 25 plates (fewer on 2) and its plate weight
+  came out heavier on 48 plates, lighter on 21. Some extra items are real: dressings, grains
+  and small fruit hidden from above. Some look like the same food counted twice across photos:
+  two items with overlapping names on 11 plates, against 7 with the overhead photo alone.
+- That pushes the existing overestimate further: weight got worse, and calories came out
+  level.
+- The stills are a weak stand-in for a user's photos. Each is the first frame of a camera
+  moving around the plate: some show the whole plate from the side, others only part of it,
+  close up. A person framing the whole plate may get more out of a side photo. The result does
+  show that Pass 1's counting across photos needs work before extra photos pay off.
+
+### Revised prompt vs the pilot's
+
+The pilot's prompt, sent today exactly as the pilot sent it (same model, same effort), returned
+unusable answers for 19 of 97 plates. Most were a single item, sometimes unnamed or named "x",
+in under 170 output tokens; the rest had blank `db_query` fields, which the USDA layer counts as
+0 kcal. None of the pilot's own 20 answers did this, and the revised prompt did it on none of 101
+plates. One more plate ran out of output tokens. Comparing on the 80 plates where both prompts
+answered properly:
+
+| | Pilot's prompt | Revised prompt |
+|---|---|---|
+| kcal MAE % | 51.2% | 39.2% |
+| weight MAE % | 38.5% | 32.5% |
+| Median predicted / true weight | 1.30 | 1.22 |
+| True weight inside the item's gram range | 47% (ranges 73% wide) | 59% (88% wide) |
+| True kcal inside the report's kcal band | 52% | 64% |
+| Items below 0.4 / 0.4-0.7 / 0.7-0.9 confidence (all 100 plates) | 4 / 127 / 9 | 27 / 113 / 18 |
+
+| Plate by plate | Revised closer | Pilot's closer | Ties | Sign test p |
+|---|---|---|---|---|
+| kcal | 41 | 34 | 5 | 0.49 |
+| weight | 46 | 18 | 16 | 0.001 |
+
+The six suggested changes below did what they were meant to: a smaller overestimate, wider
+ranges that cover more, and a confidence scale used across its range. Weight is clearly better;
+calories are better on average but not plate by plate. The ranges still fall short of 80%.
+
 ## Suggested Pass 1 changes
 
 To A/B against the current prompt on the same plates. None of this should be fitted to
@@ -218,8 +356,9 @@ Nutrition5k's fixed camera and plates, which users' photos won't share.
 _All six are in the Pass 1 prompt since 2026-12-27, along with guidance for several photos
 and a `brand` field (see `docs/photo_subagent_prompts.md`). For suggestion 6 the matcher now
 requires the first word of a query in USDA order: "bagel, cheese topped" matches *Bagel*, not
-the soft pretzel, and "tomatoes, cherry" matches tomatoes. Not measured yet: the next run
-compares them with the pilot's prompt (`--prompt pilot`)._
+the soft pretzel, and "tomatoes, cherry" matches tomatoes. Measured on 100 plates on
+2026-12-27 (see "Revised prompt vs the pilot's" above): weight is clearly better and the ranges
+cover more, though not yet 80%._
 
 1. **Stop the schema example from setting the defaults.** Its one item (confidence 0.5, range
    -21%/+32%) is what most outputs resemble. Show two contrasting items instead, e.g. a
@@ -251,6 +390,9 @@ compares them with the pilot's prompt (`--prompt pilot`)._
 - `dish_1566501575` is labeled 54 g of brownies, but its photo shows a chicken salad. It is
   listed in `BAD_LABELS` and never picked. Reports list plates whose predicted weight is off
   by more than 3x, so more of these can be found.
+- The 100-plate run flagged two such plates, and both labels match their photos, so the misses
+  are Pass 1's: `dish_1563998210` (91 g, mostly chicken, which Pass 1 called 25 g of food
+  scraps) and `dish_1558461431` (5 g of spinach leaves, estimated at 25 g).
 
 - The dish metadata CSVs have no `num_ingrs` column, although the dataset's README lists one:
   each row is the dish id, five totals, then 7 fields per ingredient.
