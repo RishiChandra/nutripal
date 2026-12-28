@@ -10,11 +10,18 @@ there is something to ask, to phrase the chosen questions (:class:`Pass3Output`)
 """
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from .nutrition import Macros
+
 Mode = Literal["portion", "identity"]
+Grams = Annotated[float, Field(ge=0)]
+
+# For a user who tracks protein: 10 g of protein is about 30 g of chicken breast.
+PROTEIN_ITEM_SWING_G = 10.0
+PROTEIN_BAND_TOLERANCE_G = 20.0
 
 
 class GateThresholds(BaseModel):
@@ -47,6 +54,31 @@ class GateThresholds(BaseModel):
         "'spaghetti with marinara sauce' score about 0.67.",
     )
     max_questions: int = Field(default=2, ge=0, description="Questions asked per round, at most.")
+    macro_item_swing: dict[str, Grams] = Field(
+        default_factory=dict,
+        description="Nutrients the user tracks besides calories, in grams: an item whose swing "
+        "in one is over this needs a portion question, e.g. {'protein': 10}.",
+    )
+    macro_band_tolerance: dict[str, Grams] = Field(
+        default_factory=dict,
+        description="Nutrients the user tracks besides calories, in grams: the meal passes only "
+        "if its total swing in each is at most this, e.g. {'protein': 20}.",
+    )
+
+    @classmethod
+    def for_protein_tracking(cls, **overrides: Any) -> GateThresholds:
+        """The defaults, plus protein: an item's protein swing over 10 g, or the meal's over
+        20 g, needs a portion question, even when its calories alone wouldn't."""
+        settings = {
+            "macro_item_swing": {"protein": PROTEIN_ITEM_SWING_G},
+            "macro_band_tolerance": {"protein": PROTEIN_BAND_TOLERANCE_G},
+            **overrides,
+        }
+        return cls(**settings)
+
+    def tracked_macros(self) -> list[str]:
+        """The nutrients besides calories the gate keeps within tolerance, sorted."""
+        return sorted(set(self.macro_item_swing) | set(self.macro_band_tolerance))
 
 
 class Driver(BaseModel):
@@ -55,6 +87,9 @@ class Driver(BaseModel):
     mode: Mode
     kcal_point: float
     kcal_swing: float
+    macro_swings: Macros = Field(
+        default_factory=dict, description="The item's swing in each tracked nutrient (grams)."
+    )
     reason: str
 
 
@@ -67,12 +102,20 @@ class Clarification(BaseModel):
         "fixes kcal_per_g instead, an error the swing doesn't measure. None when the item has no "
         "DB match, so its calories are unknown."
     )
+    removes_macro_swings: Macros = Field(
+        default_factory=dict,
+        description="The item's swing in each tracked nutrient (grams), which a portion answer "
+        "collapses too.",
+    )
 
 
 class GateOutput(BaseModel):
     gate: Literal["pass", "needs_clarification"]
     total_kcal_point: float
     total_kcal_swing: float
+    total_macro_swings: Macros = Field(
+        default_factory=dict, description="The meal's swing in each tracked nutrient (grams)."
+    )
     finalize: bool = Field(
         description="True when nothing is left to ask: the meal passed, or every driver's "
         "question was already asked this meal."

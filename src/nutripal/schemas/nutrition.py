@@ -51,6 +51,11 @@ class ScaledItem(BaseModel):
     kcal_low: float
     kcal_high: float
     kcal_swing: float = Field(description="kcal_high - kcal_low; this item's calorie uncertainty.")
+    macro_swings: Macros = Field(
+        default_factory=dict,
+        description="macros_high - macros_low for each nutrient: the same uncertainty in grams "
+        "of protein, carb, fat and fiber, for users who track one of them.",
+    )
     kcal_share: float | None = Field(
         default=None, description="Display-only share of total calories."
     )
@@ -71,3 +76,7 @@ class MealReport(BaseModel):
         description="How total_kcal_swing combines the item swings: a sum, or root-sum-square.",
     )
     kcal_band: tuple[float, float] = Field(description="Asymmetric [low, high] calorie band.")
+    total_macro_swings: Macros = Field(
+        default_factory=dict,
+        description="Each nutrient's item swings, combined like total_kcal_swing.",
+    )

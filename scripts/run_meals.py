@@ -41,6 +41,7 @@ from nutripal import analyze_meal
 from nutripal.config import Settings, get_settings
 from nutripal.model import make_client
 from nutripal.nutrition import default_db_and_cache
+from nutripal.schemas import GateThresholds
 
 REPO = Path(__file__).resolve().parents[1]
 PASSES = ("pass1", "pass2", "pass3")
@@ -260,6 +261,7 @@ def run_meal(
     client: Any,
     answer_fn: Any,
     max_rounds: int,
+    thresholds: GateThresholds | None = None,
 ) -> dict[str, Any]:
     """Run one meal through analyze_meal, print a summary, and return everything as a dict."""
     recorder = RecordingClient(client)
@@ -273,6 +275,7 @@ def run_meal(
             cache=cache,
             answer_fn=answer_fn,
             max_rounds=max_rounds,
+            thresholds=thresholds,
             settings=settings,
             client=recorder,
         )
@@ -331,6 +334,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", metavar="NAME", help="run only the meal with this name")
     parser.add_argument("--interactive", action="store_true", help="answer the gate's questions")
     parser.add_argument("--max-rounds", type=int, default=2, help="clarification rounds per meal")
+    parser.add_argument(
+        "--track-protein",
+        action="store_true",
+        help="gate on protein too, as for a user who tracks it (10 g per item, 20 g per meal)",
+    )
     args = parser.parse_args(argv)
 
     folder = args.folder.expanduser().resolve()
@@ -378,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
                 client=client,
                 answer_fn=answer_fn,
                 max_rounds=args.max_rounds,
+                thresholds=GateThresholds.for_protein_tracking() if args.track_protein else None,
             )
             slug = re.sub(r"[^A-Za-z0-9._-]+", "-", meal.name)
             (run_dir / f"{index:02d}-{slug}.json").write_text(json.dumps(result, indent=2))

@@ -468,6 +468,8 @@ Thresholds live in `GateThresholds`; tune them against Nutrition5k.
 | `id_threshold` | 0.6 | `recognition_confidence` below this, on a material photo item, raises an identity question. |
 | `match_threshold` | 0.7 | `match_confidence` below this, on a material item, raises an identity question. Correct USDA matches score 0.8–1.0; partial ones score lower: "Spaghetti sauce" for "spaghetti with marinara sauce" scores 0.67, and the Nutrition5k pilot's cheese bagel → "Pretzels, soft, topped with cheese" scored 0.44. |
 | `max_questions` | 2 | Questions asked per round, at most. |
+| `macro_item_swing` | `{}` | For nutrients the user tracks besides calories, in grams: an item whose swing in one is over this needs a portion question. `GateThresholds.for_protein_tracking()` sets `{"protein": 10}` (about 30 g of chicken breast). |
+| `macro_band_tolerance` | `{}` | The same, for the meal: it passes only if its total swing in each tracked nutrient is at most this. The protein preset sets `{"protein": 20}`. |
 
 **Drivers** are the reasons a meal can't pass. There are two kinds:
 
@@ -475,7 +477,9 @@ Thresholds live in `GateThresholds`; tune them against Nutrition5k.
   still over `band_tolerance_kcal`, the next-largest swings. Each question is taken to remove its
   item's swing, so these are the fewest questions that would bring the meal back within
   tolerance. The remaining swings combine the way the report's did: a linear sum by default,
-  quadrature if configured.
+  quadrature if configured. For each tracked nutrient the same rules run on its swing in grams
+  (`macro_swings`: `(grams_high - grams_low) * protein_per_g`), so a protein-focused user is
+  asked about the chicken even when its calories alone would pass.
 - **Identity.** A calorically material item (`kcal_high >= material_kcal`) with
   `recognition_confidence < id_threshold` or `match_confidence < match_threshold`. A wrong ID or
   a wrong DB match means `kcal_per_g` itself is wrong, which the portion range does NOT
@@ -489,7 +493,9 @@ The meal **passes** when there are no drivers. Otherwise the gate picks the ques
   rescale a food whose calories per gram are in doubt.
 - Ranked by the calorie uncertainty each removes. Items with no DB match come first, then the
   portion drivers by `kcal_swing`, then the other identity drivers by `kcal_high`. At most
-  `max_questions`.
+  `max_questions`. With tracked nutrients, portion drivers rank by their largest swing relative
+  to that swing's per-item limit (`kcal_swing / item_swing_kcal`, `protein swing / 10 g`, ...);
+  with calories alone that is `kcal_swing` order.
 - Never the same `(item, type)` twice in one meal: the next question in line takes its place.
   Asking "cheese bagel or soft pretzel?" again can't fix a weak DB match.
 - `finalize` is true once nothing is left to ask: the meal passed, or every driver's question
@@ -624,5 +630,8 @@ stays fixed; the answer just sharpens the reconciliation.
 - **The swing metric generalizes to any tracked macro.** For a user who tracks protein, run
   the same `swing = range × density` on grams-of-protein and gate on `protein_swing` too — so
   Nutri Pal asks about the chicken portion for a protein-focused user even when the calorie
-  swing alone wouldn't have tripped the gate.
+  swing alone wouldn't have tripped the gate. Built: every item carries `macro_swings`, the
+  report `total_macro_swings`, and `GateThresholds.for_protein_tracking()` (or any nutrient via
+  `macro_item_swing` / `macro_band_tolerance`) turns it on. Carbs for a diabetic user would
+  work the same way; the thresholds for that are untuned.
 ```

@@ -270,3 +270,72 @@ def test_apply_phrasing_changes_only_the_wording():
     assert out.model_dump(exclude={"clarifications"}) == gate.model_dump(
         exclude={"clarifications"}
     )
+
+
+# --- tracked nutrients (protein) -----------------------------------------------------------
+
+
+def lean(id: str, name: str, low: float, high: float, kcal_per_g: float, protein_per_g: float):
+    """An item with protein too, for the protein-tracking gate."""
+    resolved = ResolvedFood(
+        db_match=DbMatch(fdc_id=1, description=name, match_confidence=0.97),
+        per_g={"kcal": kcal_per_g, "protein": protein_per_g},
+    )
+    return scale_item(
+        id=id,
+        name=name,
+        portion=Portion(grams=(low + high) / 2, grams_low=low, grams_high=high),
+        resolved=resolved,
+        recognition_confidence=0.9,
+    )
+
+
+# 100-135 g of chicken breast: a 58 kcal swing (under 60) but 10.9 g of protein (over 10).
+LEAN_CHICKEN = lean("item_1", "chicken breast", 100, 135, 1.65, 0.31)
+TOAST = lean("item_2", "toast", 25, 45, 2.9, 0.09)  # 58 kcal swing, 1.8 g protein
+
+
+def test_protein_tracking_asks_about_a_portion_calories_alone_would_pass():
+    report = meal(LEAN_CHICKEN)
+    assert evaluate_gate(report).gate == "pass"  # calories only: 58 kcal is fine
+
+    gate = evaluate_gate(report, GateThresholds.for_protein_tracking())
+    assert asks(gate) == [("item_1", "portion")]
+    assert "10.9 g protein swing (100-135 g at 0.31 g protein/g), over 10" in gate.drivers[0].reason
+    question = gate.clarifications[0]
+    assert question.removes_kcal_swing == pytest.approx(57.8)
+    assert question.removes_macro_swings == {"protein": pytest.approx(10.9)}
+    assert gate.total_macro_swings == {"protein": pytest.approx(10.9)}
+    assert ", 36 g protein (range 31-42)" in gate.notes_for_user_facing_report
+
+
+def test_protein_band_asks_the_fewest_largest_protein_swings():
+    # Egg whites, 0.52 kcal/g: three ~8 g protein swings, none over 10 alone and only ~39 kcal
+    # each (117 in all, within 120), but 25 g of protein together, over 20.
+    whites = [lean(f"item_{n}", f"egg whites {n}", 100, 173 + n, 0.52, 0.11) for n in (1, 2, 3)]
+    report = meal(*whites)
+    assert evaluate_gate(report).gate == "pass"
+    gate = evaluate_gate(report, GateThresholds.for_protein_tracking())
+    assert asks(gate) == [("item_3", "portion")]  # the largest; the other two leave 16.4 g
+    assert "the meal's 25 g protein swing is over 20" in gate.drivers[0].reason
+
+
+def test_questions_rank_by_swing_relative_to_its_limit():
+    # Both calorie swings are over 50, the toast's a little more (58 vs 57.8 kcal). Against a
+    # protein limit of 8 g, the chicken's 10.9 g presses harder still, so it comes first.
+    report = meal(TOAST, LEAN_CHICKEN)
+    calories = GateThresholds(item_swing_kcal=50)
+    assert asks(evaluate_gate(report, calories)) == [("item_2", "portion"), ("item_1", "portion")]
+    protein = GateThresholds.for_protein_tracking(
+        item_swing_kcal=50, macro_item_swing={"protein": 8}
+    )
+    assert asks(evaluate_gate(report, protein)) == [("item_1", "portion"), ("item_2", "portion")]
+
+
+def test_untracked_nutrients_change_nothing():
+    report = meal(LEAN_CHICKEN, TOAST)
+    gate = evaluate_gate(report)
+    assert gate.total_macro_swings == {}
+    assert all(c.removes_macro_swings == {} for c in gate.clarifications)
+    assert "protein" not in gate.notes_for_user_facing_report
+    assert report.total_macro_swings["protein"] == pytest.approx(10.9 + 1.8)

@@ -148,6 +148,8 @@ def test_scale_item_math_and_swing():
     assert item.kcal_high == pytest.approx(313.5)    # 190 * 1.65
     assert item.kcal_swing == pytest.approx(66.0)    # (190-150) * 1.65
     assert item.macros["protein"] == pytest.approx(52.7)
+    assert item.macro_swings["protein"] == pytest.approx(12.4)  # (190-150) * 0.31
+    assert "kcal" not in item.macro_swings  # that one is kcal_swing
     assert item.match_confidence == 0.9
     assert item.source == "photo"
 
@@ -204,6 +206,16 @@ def test_aggregate_quadrature_shrinks_swing():
     # sqrt(66^2 + 88.4^2) = 110.3
     assert report.total_kcal_swing == pytest.approx(110.3, abs=0.05)
     assert report.total_kcal_swing < 154.4  # quadrature never exceeds linear
+
+
+def test_aggregate_combines_each_nutrients_swing_like_the_calories():
+    linear = aggregate(_two_items(), swing_mode="linear")
+    quadrature = aggregate(_two_items(), swing_mode="quadrature")
+    protein = [item.macro_swings.get("protein", 0.0) for item in linear.items]
+    assert linear.total_macro_swings["protein"] == pytest.approx(sum(protein), abs=0.05)
+    assert quadrature.total_macro_swings["protein"] == pytest.approx(
+        sum(swing**2 for swing in protein) ** 0.5, abs=0.05
+    )
 
 
 def test_aggregate_empty_is_safe():
