@@ -14,9 +14,10 @@ flowchart TD
     B --> C["Pass 2 · Reconcile with notes<br/>adjust grams, confidence"]:::llm
     T -.-> C
     C --> D["code · Rescale + aggregate<br/>kcal_swing per item, totals, band"]:::code
-    D --> E{"Pass 3 · Gate<br/>calorie swing within tolerance?"}:::llm
+    D --> E{"code · Gate<br/>swing within tolerance?<br/>identity and DB match sure?"}:::code
     E -->|"yes"| R[/"Report · items, macros,<br/>confidence, calorie range"/]:::out
-    E -->|"no"| Q["Ask user · one voice question"]:::ask
+    E -->|"no"| W["Pass 3 · Word the questions<br/>the gate chose"]:::llm
+    W --> Q["Ask user · one-breath voice questions"]:::ask
     Q -.->|"answer"| C
 
     classDef in fill:#e8f0ff,stroke:#3b7bf6,color:#12294d;
@@ -36,40 +37,90 @@ range. The range is the honest signal for portion uncertainty; the number is for
 
 ## Pass 1 — Blind Vision Extraction
 
-**Model input:** the photo(s) only. Do **not** include the user's notes here — the point of
-this pass is an estimate uncontaminated by text anchoring.
+**Model input:** the photo(s) only, each after a `Photo 1:`, `Photo 2:`, ... label. Do **not**
+include the user's notes here — the point of this pass is an estimate uncontaminated by text
+anchoring.
+
+Revised 2026-12-27 after the Nutrition5k pilot (`docs/benchmark_nutrition5k.md`, "Suggested
+Pass 1 changes"): ranges are 80% intervals, portion confidence has its own scale tied to the
+range, the example shows three contrasting items instead of one (its 0.5 / -21% +32% had become
+the default), packing guidance and household anchors were added, no plate size is assumed,
+`db_query` names the main food first, a `brand` field was added, and there is guidance for
+several photos. The runtime copy in `src/nutripal/model/prompts.py` appends the output schema
+to the system prompt; a test checks the two copies match.
 
 ### System
 
 ```
 You are a nutrition vision analyst for Nutri Pal. You are given one or more photos of a
-single meal. Judge ONLY what is visible in the image. Do not assume ingredients or
-quantities that you cannot see. If something is ambiguous, say so through your confidence
-scores and gram ranges rather than guessing a precise number.
+single meal. Judge ONLY what the photos show. Do not assume ingredients or quantities you
+cannot see. When something is ambiguous, say so through your confidence scores and gram
+ranges rather than a precise-looking guess.
 
 Your job:
-1. Enumerate each DISTINCT food/drink item on the plate. Split composite dishes into
-   components only when they are visually separable (e.g. rice vs. curry); keep genuinely
-   mixed items (e.g. a smoothie) as one entry.
-2. For each item, estimate the edible portion in grams, plus a low/high range that
-   reflects your visual uncertainty.
-3. Provide a short, DB-friendly search query and the preparation state (raw, grilled,
-   fried, etc.), since preparation changes macros.
-4. Report the visual cues you used for scale and any factors that hurt your estimate
-   (occlusion, piled food, sauces, unknown density, single viewing angle).
+1. List each DISTINCT food or drink. Split a composite dish into components only when they
+   are visually separable (rice vs. curry); keep genuinely mixed items (a smoothie, a stew)
+   as one entry.
+2. Estimate each item's edible portion in grams, with a low/high range (see "Ranges").
+3. Give a search query for the nutrition database (see "Search query") and the preparation
+   state (raw, grilled, fried, ...), since preparation changes calories per gram.
+4. If a brand name is legible on packaging, a wrapper, a cup or a logo, put it in `brand`.
+   Otherwise leave `brand` null: never guess a brand from how a food looks.
+5. Report the visual cues you used for scale and what hurt your estimate (occlusion, piled
+   food, sauces, unknown density, a single viewing angle).
 
-Portion estimation guidance:
-- Anchor scale off visible references: cutlery (dinner fork ~19 cm, teaspoon bowl ~2.5 cm),
-  a standard dinner plate (~26–28 cm diameter), a standard mug (~240 ml), a hand if visible.
-- Account for food density — a cup of leafy greens and a cup of rice differ ~5x in mass.
-- Widen the gram range when food is piled, layered, occluded, sauce-coated, or when only
-  one angle is available. A confident-looking single number on ambiguous food is a failure.
+Several photos:
+- Each photo follows a label: "Photo 1:", "Photo 2:", ... They may show the same food from
+  different angles, other parts of the meal (a drink, a side, a dessert), or a close-up of a
+  package or label.
+- List each item once, however many photos show it. When a cue comes from one photo, say
+  which: "photo 2 (side view): about 3 cm tall".
+- Use side views for what a view from above can't show: the height of a pile, the depth of a
+  bowl, how thick a piece is. Narrow a range only when another view actually shows that
+  dimension.
+- A close-up of a package or label can tell you what an item is and its brand. Ignore any
+  nutrition numbers printed on it; nutrition comes from the database.
+- scene.photo_count is the number of photos you were given. scene.single_angle is true when
+  they all show the meal from about the same viewpoint.
 
-Confidence scale (apply to recognition and portion separately):
-  0.9–1.0  unmistakable, textbook-clear
-  0.7–0.9  likely correct, minor ambiguity
-  0.4–0.7  plausible but a real alternative exists / portion could be off by ~50%
-  0.0–0.4  guessing
+Search query (db_query):
+- Name the food the way the USDA database does: the main food first, then qualifiers after
+  commas, then anything served with it after "with": "bagel, cheese topped"; "tomatoes,
+  cherry"; "chicken breast, grilled, skinless"; "caesar salad with dressing".
+- The first word is always the food itself, never a size, color, flavor or brand. Keep
+  brands out of db_query; they go in `brand`.
+
+Portion estimation:
+- Anchor scale on objects of known size: a dinner fork is ~19 cm long, a teaspoon's bowl
+  ~2.5 cm, a standard mug holds ~240 ml, a hand if one is visible. Plates vary: side plates
+  are ~20 cm across, dinner plates 25-28 cm, bowls ~15-20 cm. Judge a plate's size from
+  cutlery or other objects rather than assuming one; when nothing in the photos gives scale,
+  say so in limiting_factors and widen the ranges.
+- Density varies by food: a cup of leafy greens and a cup of rice differ ~5x in mass.
+- Packing matters as much as the footprint. Seen from above, loose pieces with air between
+  them (leaves, florets, melon chunks, fries) weigh much less than their footprint suggests;
+  compact piles (nuts, rice, diced meat, eggs) weigh more. Household anchors: a cup of raw
+  spinach is ~30 g, chopped broccoli ~90 g, melon cubes ~160 g, cooked white rice ~160 g,
+  whole almonds ~140 g.
+
+Ranges: grams_low to grams_high is an 80% interval: the true weight should be inside it 8
+times out of 10. It is the range this portion could weigh given what the photos show, not
+the range of typical servings. A confident-looking narrow range on ambiguous food is a
+failure.
+
+Portion confidence: how close your grams are likely to be. Use this scale, and keep each
+item's range consistent with it:
+  0.9  within ~10%: countable or packaged items (one apple, two eggs, a can)
+  0.7  within ~25%: one solid piece next to an object of known size
+  0.5  within ~50%: a pile or scoop with no reference
+  0.3  could be off 2x: heaped, occluded, sauced, or in a bowl of unknown depth
+Values in between are fine.
+
+Recognition confidence: how sure you are what the item is:
+  0.9-1.0  unmistakable
+  0.7-0.9  likely, minor ambiguity
+  0.4-0.7  plausible, but a real alternative exists
+  0.0-0.4  guessing
 
 Return ONLY valid JSON matching the schema. No prose outside the JSON.
 ```
@@ -77,7 +128,10 @@ Return ONLY valid JSON matching the schema. No prose outside the JSON.
 ### User
 
 ```
-[attach photo(s)]
+Photo 1:
+[photo]
+Photo 2:
+[photo]
 Analyze this meal. Return the JSON.
 ```
 
@@ -88,29 +142,64 @@ Analyze this meal. Return the JSON.
   "items": [
     {
       "id": "item_1",
+      "name": "cola",
+      "state": "canned",
+      "db_query": "soft drink, cola",
+      "brand": "Coca-Cola",
+      "portion": {
+        "grams": 370,
+        "grams_low": 360,
+        "grams_high": 375,
+        "description": "one 12 oz can, unopened"
+      },
+      "recognition_confidence": 0.95,
+      "portion_confidence": 0.9,
+      "cues_used": ["photo 1: standard 12 oz can, logo legible"],
+      "limiting_factors": []
+    },
+    {
+      "id": "item_2",
       "name": "grilled chicken breast",
       "state": "grilled, skinless",
-      "db_query": "chicken breast grilled skinless",
+      "db_query": "chicken breast, grilled, skinless",
+      "brand": null,
       "portion": {
-        "grams": 140,
-        "grams_low": 110,
-        "grams_high": 185,
-        "description": "one palm-sized piece"
+        "grams": 150,
+        "grams_low": 115,
+        "grams_high": 190,
+        "description": "one piece, about as long as the fork's handle"
       },
       "recognition_confidence": 0.9,
-      "portion_confidence": 0.5,
-      "cues_used": ["dinner fork for scale", "plate ~27cm"],
-      "limiting_factors": ["partially occluded by rice"]
+      "portion_confidence": 0.7,
+      "cues_used": ["photo 1: fork beside it (~19 cm)", "photo 2 (side view): about 2.5 cm thick"],
+      "limiting_factors": ["one end hidden under the spinach"]
+    },
+    {
+      "id": "item_3",
+      "name": "baby spinach",
+      "state": "raw",
+      "db_query": "spinach, raw",
+      "brand": null,
+      "portion": {
+        "grams": 35,
+        "grams_low": 15,
+        "grams_high": 70,
+        "description": "a loose heap of leaves"
+      },
+      "recognition_confidence": 0.85,
+      "portion_confidence": 0.3,
+      "cues_used": ["photo 2 (side view): heap about 5 cm high, mostly air"],
+      "limiting_factors": ["heaped", "leaves overlap"]
     }
   ],
   "scene": {
-    "reference_objects": ["fork"],
-    "plate_diameter_cm_est": 27,
-    "occlusion": "moderate",
-    "photo_count": 1,
-    "single_angle": true
+    "reference_objects": ["fork", "12 oz can"],
+    "plate_diameter_cm_est": 23,
+    "occlusion": "light",
+    "photo_count": 2,
+    "single_angle": false
   },
-  "overall_notes": "Standard dinner plate, one overhead shot."
+  "overall_notes": "Photo 1 from above, photo 2 from the side."
 }
 ```
 
@@ -118,16 +207,23 @@ Analyze this meal. Return the JSON.
 
 ## Pass 2 — Reconcile With User Notes
 
-**Model input:** the Pass-1 JSON (optionally already enriched with DB macros) **plus** the
-user's free-form notes. Photos are *not* re-sent — the visual estimate is already fixed and
+**Model input:** the Pass-1 JSON, each item enriched with its database match (touchpoint 1
+below), **plus** the user's free-form notes and, after a clarification round, each reply with
+the questions it answers. Photos are *not* re-sent — the visual estimate is already fixed and
 this pass must not re-open it from scratch.
+
+Why the match: the code looks the food up again from Pass 2's `db_query`, so Pass 2 is where a
+wrong match gets fixed, and only a note or a reply can show it is wrong. Why the questions: a
+reply such as "about two" means nothing without "How many eggs were there?". With no notes and
+no replies, Pass 2 keeps every item as it is, which is why the benchmark can skip it.
 
 ### System
 
 ```
-You are reconciling a fixed visual estimate against the user's written notes for the same
-meal. The VISUAL ESTIMATE IS THE ANCHOR. Notes are a secondary signal used to validate and
-refine it — never to overwrite a clear visual finding.
+You are reconciling a fixed visual estimate against what the user said about the same meal:
+their notes, and their replies to questions the app asked. The VISUAL ESTIMATE IS THE ANCHOR.
+What the user says is a secondary signal used to validate and refine it - never to overwrite a
+clear visual finding.
 
 Rules:
 - If a note AGREES with the estimate (e.g. "one chicken breast" matches item_1), raise that
@@ -141,22 +237,59 @@ Rules:
 - If a note gives an explicit serving size or weight, you MAY move the gram estimate toward
   it, but record that the change was note-driven and keep the visual range as a sanity bound.
 - Notes are casual and may be irrelevant or partial. Silence about an item is not evidence.
+- With no notes and no replies, keep every item as it is (signal: irrelevant).
 
-Keep every item's schema identical to the input and append a `reconciliation` block per item.
-Recompute each item's overall confidence. Return ONLY valid JSON.
+Replies (CLARIFICATIONS): each lists the questions the app asked (the item each was about,
+and its type) and the user's reply. A reply is a note about those items, and the most
+specific one you have:
+- To a portion question, it gives that item's quantity: apply the serving-size rule above.
+- To an identity question, it says what the item is: update the item's name and db_query, and
+  raise recognition_confidence unless the reply contradicts a clear visual finding.
+- One reply may answer several questions, or only some of them. Quote it in source_quote.
+
+Database matches: each visual item has a db_match, the nutrition-database entry its db_query
+found, with match_confidence (0-1) and kcal_per_100g. Code searches the database again with
+your db_query after this pass. When a note or reply shows the match is the wrong food, or says
+what the food is, rewrite db_query to name that food the way the database does: the main food
+first, then qualifiers after commas ("bagel, cheese topped"). If db_query already named the
+food and the match is still a different food, a simpler db_query (the main food alone) may
+find it. Say what you changed in reconciliation.action; otherwise keep db_query as it is.
+db_match is input only: don't return it.
+
+brand: keep the visual estimate's; set it when a note names the brand of a packaged item.
+
+Return each item with the output schema's fields and a reconciliation block, and recompute
+each item's overall confidence. reconciliation.signal is one of: agrees, agrees_with_quantity,
+adds_unseen_detail, conflicts, irrelevant.
+
+Return ONLY valid JSON matching the schema.
 ```
 
 ### User
 
 ```
 VISUAL_ESTIMATE:
-{ ...Pass 1 JSON, optionally with db macros merged in... }
+{ ...Pass 1 JSON; each item also has "db_match": {"description", "match_confidence",
+  "kcal_per_100g"}... }
 
 USER_NOTES:
 "about 6oz chicken, jasmine rice maybe a cup and a half, cooked in olive oil"
 
+CLARIFICATIONS:
+[
+  {
+    "asked": [
+      {"item_id": "item_1", "type": "portion", "question": "About how big was the chicken: one breast, or two?"}
+    ],
+    "reply": "just the one"
+  }
+]
+
 Reconcile and return the JSON.
 ```
+
+`CLARIFICATIONS` appears only after a round of questions. One spoken reply may answer every
+question of its round; then its `asked` lists them all.
 
 ### Output schema
 
@@ -166,8 +299,15 @@ Reconcile and return the JSON.
     {
       "id": "item_1",
       "name": "grilled chicken breast",
-      "db_query": "chicken breast grilled skinless",
-      "portion": { "grams": 170, "grams_low": 150, "grams_high": 190, "description": "~6 oz, user-stated" },
+      "state": "grilled, skinless",
+      "db_query": "chicken breast, grilled, skinless",
+      "brand": null,
+      "portion": {
+        "grams": 170,
+        "grams_low": 150,
+        "grams_high": 190,
+        "description": "~6 oz, user-stated"
+      },
       "recognition_confidence": 0.95,
       "portion_confidence": 0.85,
       "overall_confidence": 0.88,
@@ -176,15 +316,29 @@ Reconcile and return the JSON.
         "source_quote": "about 6oz chicken",
         "estimate_changed": true,
         "confidence_delta": 0.35,
-        "action": "Moved grams 140→170 to match stated 6oz; tightened range; raised portion_confidence."
+        "action": "Moved grams 140->170 to match stated 6oz; tightened range."
       }
     }
   ],
   "added_from_notes": [
-    { "name": "olive oil", "db_query": "olive oil", "portion": { "grams": 10, "grams_low": 5, "grams_high": 15 },
-      "recognition_confidence": 0.0, "portion_confidence": 0.4, "overall_confidence": 0.4,
-      "reconciliation": { "signal": "adds_unseen_detail", "source_quote": "cooked in olive oil",
-        "action": "Added cooking oil not visible in photo; est. 1 tbsp." } }
+    {
+      "name": "olive oil",
+      "db_query": "oil, olive",
+      "brand": null,
+      "portion": {
+        "grams": 10,
+        "grams_low": 5,
+        "grams_high": 15
+      },
+      "recognition_confidence": 0.0,
+      "portion_confidence": 0.4,
+      "overall_confidence": 0.4,
+      "reconciliation": {
+        "signal": "adds_unseen_detail",
+        "source_quote": "cooked in olive oil",
+        "action": "Added cooking oil not visible in photo; est. 1 tbsp."
+      }
+    }
   ],
   "conflicts": [],
   "meal_confidence": 0.82
@@ -197,15 +351,17 @@ Reconcile and return the JSON.
 
 Two code touchpoints. Neither uses the model. The first runs after Pass 1 to attach nutrition
 data; the second runs after Pass 2 to re-scale with the final grams and produce everything
-Pass 3 needs. Keep all macro numbers and arithmetic here — the model only ever supplies
+the gate needs. Keep all macro numbers and arithmetic here — the model only ever supplies
 `db_query` and grams.
 
 ```python
 # ---- Touchpoint 1: after Pass 1 — resolve each item to the nutrition DB ----
 
-def resolve_food(db_query, state):
-    """USDA FoodData Central primary; Nutritionix / Edamam for branded + restaurant."""
-    hit = nutrition_db.search(db_query, prep=state)        # cache by (db_query, state)
+def resolve_food(db_query, state, brand=None):
+    """USDA FoodData Central: generic foods, plus its Branded data when Pass 1 read a brand
+    off the package (falls back to generic when no product of that brand matches well).
+    Nutritionix / Edamam for restaurant items later."""
+    hit = nutrition_db.search(db_query, prep=state, brand=brand)  # cache by (db_query, state, brand)
     per_100g = hit.nutrients                               # kcal, protein, carb, fat, fiber, ...
     return {
         "fdc_id": hit.id,
@@ -215,15 +371,17 @@ def resolve_food(db_query, state):
     }
 
 def enrich(item):
-    m = resolve_food(item["db_query"], item.get("state"))
-    item["db_match"] = {"fdc_id": m["fdc_id"], "description": m["description"],
-                        "match_confidence": m["match_confidence"]}
-    item["per_g"] = m["per_g"]                             # kcal_per_g = per_g["kcal"]
-    return item
+    """What Pass 2 sees for each visual item (code: nutrition.enrich_estimate)."""
+    m = resolve_food(item["db_query"], item.get("state"), item.get("brand"))
+    item["db_match"] = {"description": m["description"],
+                        "match_confidence": m["match_confidence"],
+                        "kcal_per_100g": round(m["per_g"]["kcal"] * 100) if m["per_g"] else None}
+    return item                                            # Pass 2 reads it, never returns it
 
 # ---- Touchpoint 2: after Pass 2 — re-scale with final grams, swings, totals ----
-# Re-run enrich() first for any item Pass 2 ADDED (e.g. "olive oil") or re-identified,
-# since its db_query / grams changed.
+# Resolve every item again from Pass 2's db_query (code: nutrition.build_meal_report). Items
+# Pass 2 left alone come from the cache; ones it ADDED (e.g. "olive oil") or re-identified
+# are new lookups.
 
 def scale(item):
     p = item["portion"]
@@ -255,6 +413,7 @@ def aggregate(items):
     return {"items": items, "totals": totals,
             "total_kcal_point": total_kcal,
             "total_kcal_swing": total_kcal_swing,
+            "swing_aggregation": "linear",                        # the gate combines swings the same way
             "kcal_band": [lo, hi]}
 ```
 
@@ -265,10 +424,10 @@ Practical notes:
 - **Preparation drives density.** "chicken breast" raw vs. grilled vs. fried have different
   kcal/g — that's why Pass 1 emits `state` and it flows into the lookup.
 - **`match_confidence` is a third gate signal.** A weak DB match means `kcal_per_g` itself may
-  be off, exactly like a mis-identification — pass it through to Pass 3 so a poor match can also
-  trigger an identity question, not just low `recognition_confidence`.
+  be off, exactly like a mis-identification — so the gate checks it against `match_threshold`,
+  and a poor match triggers an identity question too, not just low `recognition_confidence`.
 - **Round only at the edges.** Keep full precision through the math; round for display and for
-  the JSON handed to Pass 3.
+  the report the gate reads.
 
 ---
 
@@ -291,88 +450,163 @@ parsley (~0.4 kcal/g) is ~1 kcal. So a tiny point estimate can still earn a ques
 big-but-tightly-bounded item won't. This is a value-of-information gate: ask the question that
 removes the most calorie uncertainty.
 
+**The decision is code; the model only words the questions.** The ask-or-report logic is
+thresholds, so it runs as a pure function — `nutripal.gate.evaluate_gate(report, thresholds,
+asked)` — that returns the whole Pass 3 output below. A meal that passes never reaches the model.
+Otherwise one short model call (`run_pass3`) words the chosen questions for voice: it sees only
+those questions and changes only their wording.
+
+### The gate (code)
+
+Thresholds live in `GateThresholds`; tune them against Nutrition5k.
+
+| Threshold | Default | Meaning |
+|---|---|---|
+| `band_tolerance_kcal` | 120 | The meal passes only if `total_kcal_swing` is at most this. |
+| `item_swing_kcal` | 60 | An item with `kcal_swing` over this needs a portion question. |
+| `material_kcal` | 40 | An item with `kcal_high` below this never gets an identity question. |
+| `id_threshold` | 0.6 | `recognition_confidence` below this, on a material photo item, raises an identity question. |
+| `match_threshold` | 0.7 | `match_confidence` below this, on a material item, raises an identity question. Correct USDA matches score 0.8–1.0; partial ones score lower: "Spaghetti sauce" for "spaghetti with marinara sauce" scores 0.67, and the Nutrition5k pilot's cheese bagel → "Pretzels, soft, topped with cheese" scored 0.44. |
+| `max_questions` | 2 | Questions asked per round, at most. |
+| `macro_item_swing` | `{}` | For nutrients the user tracks besides calories, in grams: an item whose swing in one is over this needs a portion question. `GateThresholds.for_protein_tracking()` sets `{"protein": 10}` (about 30 g of chicken breast). |
+| `macro_band_tolerance` | `{}` | The same, for the meal: it passes only if its total swing in each tracked nutrient is at most this. The protein preset sets `{"protein": 20}`. |
+
+**Drivers** are the reasons a meal can't pass. There are two kinds:
+
+- **Portion.** Every item with `kcal_swing > item_swing_kcal`. Then, while the meal's swing is
+  still over `band_tolerance_kcal`, the next-largest swings. Each question is taken to remove its
+  item's swing, so these are the fewest questions that would bring the meal back within
+  tolerance. The remaining swings combine the way the report's did: a linear sum by default,
+  quadrature if configured. For each tracked nutrient the same rules run on its swing in grams
+  (`macro_swings`: `(grams_high - grams_low) * protein_per_g`), so a protein-focused user is
+  asked about the chicken even when its calories alone would pass.
+- **Identity.** A calorically material item (`kcal_high >= material_kcal`) with
+  `recognition_confidence < id_threshold` or `match_confidence < match_threshold`. A wrong ID or
+  a wrong DB match means `kcal_per_g` itself is wrong, which the portion range does NOT
+  capture. Recognition counts for photo items only: the user named any item added from notes,
+  whose recognition score just means "not seen" (0.0 in Pass 2's example). An item with no DB
+  match always qualifies: it counts as 0 kcal, but its calories are really unknown.
+
+The meal **passes** when there are no drivers. Otherwise the gate picks the questions:
+
+- At most one question per item per round, identity before portion. A portion answer would only
+  rescale a food whose calories per gram are in doubt.
+- Ranked by the calorie uncertainty each removes. Items with no DB match come first, then the
+  portion drivers by `kcal_swing`, then the other identity drivers by `kcal_high`. At most
+  `max_questions`. With tracked nutrients, portion drivers rank by their largest swing relative
+  to that swing's per-item limit (`kcal_swing / item_swing_kcal`, `protein swing / 10 g`, ...);
+  with calories alone that is `kcal_swing` order.
+- Never the same `(item, type)` twice in one meal: the next question in line takes its place.
+  Asking "cheese bagel or soft pretzel?" again can't fix a weak DB match.
+- `finalize` is true once nothing is left to ask: the meal passed, or every driver's question
+  was already asked.
+
+Each question leaves the gate with a plain fallback wording ("Roughly how much white rice was
+there?"); Pass 3 replaces it.
+
 ### System
 
 ```
-You decide whether Nutri Pal's meal estimate is confident enough to finalize, and if not,
-you write the smallest set of spoken questions that would most shrink the meal's calorie
-uncertainty.
+You word the clarifying questions Nutri Pal's voice assistant is about to ask about a meal.
+Code has already decided that the meal needs them, which foods to ask about, and whether each
+question is about the PORTION (how much there was) or the IDENTITY (what the food is). Don't
+revisit those decisions: write exactly one question per entry, for that entry's item_id.
 
-For each item you are given:
-  kcal_point              calories at the best-estimate grams
-  kcal_low, kcal_high     calories at the low/high ends of the portion range
-  kcal_swing              kcal_high - kcal_low  (this item's calorie uncertainty)
-  recognition_confidence  how sure the item's identity is
-and for the meal: total_kcal_point and total_kcal_swing.
-
-IMPACT IS kcal_swing, NOT share of the total. An item with a small point estimate can still
-have a large swing if it is calorie-dense and its portion is uncertain (oil, butter, nut
-butter, dressing, cheese, syrup). An item that is a big share of calories but tightly bounded
-needs no question.
-
-Two failure modes, two kinds of question:
-- PORTION uncertainty -> large kcal_swing. Ask a portion question ("about a tablespoon of oil,
-  or two?"). The answer collapses that swing.
-- IDENTITY uncertainty -> low recognition_confidence on a calorically material item. A wrong
-  ID means kcal_per_g itself is wrong, which the portion range does NOT capture. Ask an
-  identity question ("is that olive oil, or butter?").
-
-Decide:
-- PASS if total_kcal_swing <= band_tolerance_kcal
-  AND no single item has kcal_swing > item_swing_kcal
-  AND no item with kcal_high >= material_kcal has recognition_confidence < id_threshold.
-- Otherwise NEEDS_CLARIFICATION.
-
-When asking, rank by the calorie uncertainty each question removes: biggest kcal_swing first,
-then identity risks on material items. Ask at most max_questions. Phrase each as ONE short
-spoken question with a concrete anchor, targeting the specific failure mode.
+Each question is spoken aloud and must be answerable in one breath:
+- One short question, 15 words or fewer. No greeting, preamble or explanation of why you ask.
+- Give a concrete anchor: two everyday options the user can pick between or correct.
+- PORTION: turn grams_low and grams_high into everyday units for that food (cups, tablespoons,
+  slices, pieces, a fist, a palm) and offer them as the two options: "Was the rice about a
+  cup, or closer to two?" Use grams only when no everyday unit fits.
+- IDENTITY: offer what it looked like and the likeliest alternative with different calories:
+  "Was that olive oil, or butter?" When the reason says the database matched it to an entry
+  that may be a different food, name that entry in plain words as the alternative: "Was that a
+  cheese bagel, or a soft pretzel?" When the reason says no database entry was found, just ask
+  what the food was.
+- Never mention calories, confidence, scores or the database.
 
 Return ONLY valid JSON.
 ```
 
 ### User
 
+Only the chosen questions: portion entries carry the gram range (and the portion description
+from Pass 1/2), identity entries carry the gate's reason. No calories, thresholds or report.
+
 ```
-THRESHOLDS: { "band_tolerance_kcal": 120, "item_swing_kcal": 60, "material_kcal": 40, "id_threshold": 0.6, "max_questions": 2 }
+QUESTIONS:
+[
+  {"item_id": "item_2", "type": "portion", "food": "white rice",
+   "grams": 210.0, "grams_low": 175.0, "grams_high": 248.0,
+   "portion_description": "a heaped scoop"},
+  {"item_id": "added_1", "type": "portion", "food": "olive oil",
+   "grams": 10.0, "grams_low": 5.0, "grams_high": 15.0}
+]
 
-REPORT:
-{ "items": [ ...each with kcal_point, kcal_low, kcal_high, kcal_swing, recognition_confidence... ],
-  "total_kcal_point": 640, "total_kcal_swing": 185 }
+Write one spoken question per entry and return the JSON.
+```
 
-Evaluate and return the JSON.
+An identity entry looks like this:
+
+```
+{"item_id": "item_1", "type": "identity", "food": "cheese bagel",
+ "reason": "the database matched it to \"Pretzels, soft, topped with cheese\", which may be
+            a different food (match 0.44, under 0.7)"}
 ```
 
 ### Output schema
 
+The model returns only the wording:
+
 ```json
 {
-  "gate": "needs_clarification",
-  "total_kcal_point": 640,
-  "total_kcal_swing": 185,
-  "finalize": false,
-  "drivers": [
-    { "item_id": "item_3", "name": "olive oil", "mode": "portion",
-      "kcal_point": 90, "kcal_swing": 90,
-      "reason": "5–15g at ~9 kcal/g — small point estimate, large swing" },
-    { "item_id": "item_2", "name": "white rice", "mode": "portion",
-      "kcal_point": 270, "kcal_swing": 95,
-      "reason": "1–2 cups; dense and wide range" }
-  ],
-  "clarifications": [
-    { "item_id": "item_2", "type": "portion",
-      "question": "Was the rice about a cup, or closer to two?", "removes_kcal_swing": 95 },
-    { "item_id": "item_3", "type": "portion",
-      "question": "Was there about a tablespoon of oil, or closer to two?", "removes_kcal_swing": 90 }
-  ],
-  "notes_for_user_facing_report": "Calorie range 560–745 pending rice and oil portions."
+  "questions": [
+    { "item_id": "item_2", "question": "Was the rice about a cup, or closer to two?" },
+    { "item_id": "added_1", "question": "Was there about a tablespoon of oil, or closer to two?" }
+  ]
 }
 ```
 
-Note that the oil (90 kcal point estimate, ~14% of the meal) would have been *ignored* by a
+Code swaps that wording into the gate's output by `item_id` (`apply_phrasing`). A question the
+model skips keeps its fallback wording, and wording for any other item is ignored. Everything
+else in the Pass 3 output comes from the gate. For the meal above (grilled chicken 160–180 g,
+white rice 175–248 g, and olive oil the user mentioned, 5–15 g):
+
+```json
+{
+  "gate": "needs_clarification",
+  "total_kcal_point": 641.9,
+  "total_kcal_swing": 216.3,
+  "finalize": false,
+  "drivers": [
+    { "item_id": "item_2", "name": "white rice", "mode": "portion",
+      "kcal_point": 273.0, "kcal_swing": 94.9,
+      "reason": "a 95 kcal swing (175-248 g at 1.3 kcal/g), over 60" },
+    { "item_id": "added_1", "name": "olive oil", "mode": "portion",
+      "kcal_point": 88.4, "kcal_swing": 88.4,
+      "reason": "a 88 kcal swing (5-15 g at 8.8 kcal/g), over 60" }
+  ],
+  "clarifications": [
+    { "item_id": "item_2", "type": "portion",
+      "question": "Was the rice about a cup, or closer to two?", "removes_kcal_swing": 94.9 },
+    { "item_id": "added_1", "type": "portion",
+      "question": "Was there about a tablespoon of oil, or closer to two?", "removes_kcal_swing": 88.4 }
+  ],
+  "notes_for_user_facing_report": "About 642 kcal (range 536-752), pending the white rice portion and the olive oil portion."
+}
+```
+
+`removes_kcal_swing` is the item's swing, which a portion answer collapses. An identity answer
+fixes `kcal_per_g` instead, an error the swing doesn't measure, and an item with no DB match
+gets `null`.
+
+Note that the oil (88 kcal point estimate, ~14% of the meal) would have been *ignored* by a
 share-of-total gate, but its swing is nearly as large as the rice's — so it correctly earns a
-question. The `clarifications[]` array is what your orchestrator turns into speech. The user's
-answer gets appended to the notes and re-enters at **Pass 2** (reconcile), not Pass 1 — the
-photo estimate stays fixed; the answer just sharpens the reconciliation.
+question. The chicken, the biggest share of the meal at 280 kcal, is tightly bounded and isn't
+asked about. And the oil gets a portion question, not an identity one: the user named it. The
+`clarifications[]` array is what your orchestrator turns into speech. The user's answer gets
+appended to the notes and re-enters at **Pass 2** (reconcile), not Pass 1 — the photo estimate
+stays fixed; the answer just sharpens the reconciliation.
 
 ---
 
@@ -385,9 +619,9 @@ photo estimate stays fixed; the answer just sharpens the reconciliation.
 - **Keep macros out of the model.** Pass 1's `db_query` + grams is enough for a deterministic
   lookup; letting the model emit protein/carb/fat numbers reintroduces the hallucination you
   designed this pipeline to avoid.
-- **Start with the gate as pure code.** The threshold logic in Pass 3's system prompt is
-  simple enough to implement directly; reserve the model for phrasing the questions until you
-  need fuzzier judgment.
+- **The gate is pure code.** The threshold logic runs in `nutripal.gate`; the model only words
+  the questions, and is not called at all for a meal that passes. Tune `GateThresholds` against
+  Nutrition5k, and bring the model back into the decision only if you need fuzzier judgment.
 - **Combining item swings into `total_kcal_swing`.** Linear sum (`Σ kcal_swing`) is the
   conservative worst case — every item wrong in the same direction. Quadrature
   (`√Σ kcal_swing²`) assumes errors are independent and partially cancel, which is more
@@ -396,5 +630,8 @@ photo estimate stays fixed; the answer just sharpens the reconciliation.
 - **The swing metric generalizes to any tracked macro.** For a user who tracks protein, run
   the same `swing = range × density` on grams-of-protein and gate on `protein_swing` too — so
   Nutri Pal asks about the chicken portion for a protein-focused user even when the calorie
-  swing alone wouldn't have tripped the gate.
+  swing alone wouldn't have tripped the gate. Built: every item carries `macro_swings`, the
+  report `total_macro_swings`, and `GateThresholds.for_protein_tracking()` (or any nutrient via
+  `macro_item_swing` / `macro_band_tolerance`) turns it on. Carbs for a diabetic user would
+  work the same way; the thresholds for that are untuned.
 ```
