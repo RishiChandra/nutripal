@@ -219,9 +219,17 @@ def models_used(settings: Settings) -> dict[str, str]:
     return {p: settings.model_for(p) for p in PASSES}
 
 
+def _ask(question: str) -> str:
+    try:
+        return input(f"    ? {question}\n    > ").strip()
+    except EOFError:  # replies piped in and used up: leave the rest unanswered
+        print()
+        return ""
+
+
 def answer_in_terminal(clarifications: list[Any]) -> list[str] | None:
     """One reply per question, in order; a blank line leaves that question unanswered."""
-    replies = [input(f"    ? {c.question}\n    > ").strip() for c in clarifications]
+    replies = [_ask(c.question) for c in clarifications]
     return replies if any(replies) else None
 
 
