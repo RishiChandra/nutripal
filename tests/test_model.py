@@ -13,7 +13,14 @@ import pytest
 
 from nutripal.config import Settings
 from nutripal.gate import evaluate_gate
-from nutripal.model import image_block, prompts, run_pass1, run_pass2, run_pass3
+from nutripal.model import (
+    image_block,
+    pass1_request,
+    prompts,
+    run_pass1,
+    run_pass2,
+    run_pass3,
+)
 from nutripal.model.runner import FALLBACK_BETA, PassError
 from nutripal.nutrition import ResolvedFood, aggregate, scale_item
 from nutripal.schemas import DbMatch, MealReport, Pass1Output, Pass2Output, Portion
@@ -68,6 +75,22 @@ def test_model_for_override_then_default():
     assert s.model_for("pass3") == "d"
 
 
+def test_effort_for_override_then_default_and_none_leaves_it_out():
+    s = Settings(_env_file=None, pass1_effort="high", pass3_effort="none")
+    assert (s.effort_for("pass1"), s.effort_for("pass2"), s.effort_for("pass3")) == (
+        "high",
+        "medium",
+        None,
+    )
+    assert Settings(_env_file=None, default_effort="none").effort_for("pass2") is None
+
+
+def test_no_effort_means_no_effort_parameter():
+    client = FakeClient(PASS2_JSON)
+    run_pass2("{}", "", client=client, settings=_settings(default_effort="none"))
+    assert "effort" not in client.messages.calls[0]["output_config"]
+
+
 # --- pass 1 -----------------------------------------------------------------
 
 
@@ -83,10 +106,35 @@ def test_run_pass1_attaches_image_and_selects_model(tmp_path):
     assert call["model"] == "claude-opus-5"          # pass1 falls back to default_model
     assert call["max_tokens"] == 16000
     assert call["system"] == prompts.PASS1_SYSTEM
+    assert call["output_config"]["effort"] == "medium"  # sent explicitly, never left to the model
     content = call["messages"][0]["content"]
-    assert content[0]["type"] == "image"             # image first
-    assert content[0]["source"]["media_type"] == "image/png"
+    assert content[0] == {"type": "text", "text": "Photo 1:"}  # every photo is labeled
+    assert content[1]["type"] == "image"
+    assert content[1]["source"]["media_type"] == "image/png"
     assert content[-1]["type"] == "text"             # text last
+
+
+def test_run_pass1_labels_each_photo_in_order():
+    client = FakeClient(PASS1_JSON)
+    run_pass1([b"top", b"side"], client=client, settings=Settings())
+    content = client.messages.calls[0]["messages"][0]["content"]
+    assert [b["type"] for b in content] == ["text", "image", "text", "image", "text"]
+    assert [content[0]["text"], content[2]["text"]] == ["Photo 1:", "Photo 2:"]
+
+
+def test_pass1_request_is_what_run_pass1_sends():
+    client = FakeClient(PASS1_JSON)
+    settings = Settings()
+    run_pass1([b"top"], client=client, settings=settings)
+    sent = {k: v for k, v in client.messages.calls[0].items() if k not in ("betas", "fallbacks")}
+    assert sent == pass1_request([b"top"], settings=settings)
+
+
+def test_cache_system_marks_the_system_prompt_as_a_cache_prefix():
+    request = pass1_request([b"top"], settings=Settings(), cache_system=True)
+    assert request["system"] == [
+        {"type": "text", "text": prompts.PASS1_SYSTEM, "cache_control": {"type": "ephemeral"}}
+    ]
 
 
 def test_run_pass1_no_images_and_strips_code_fence():

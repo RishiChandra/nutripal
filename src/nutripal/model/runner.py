@@ -100,6 +100,79 @@ def json_format(schema: type[BaseModel]) -> dict[str, Any]:
     return {"type": "json_schema", "schema": transform_schema(schema)}
 
 
+def build_request(
+    *,
+    model: str,
+    system: str,
+    user: str,
+    schema: type[BaseModel],
+    max_tokens: int,
+    images: list[Any] | None = None,
+    effort: str | None = None,
+    cache_system: bool = False,
+) -> dict[str, Any]:
+    """The Messages API request for one pass, without sending it.
+
+    ``images`` go before the text; each entry may be a ready content block, a file path, or raw
+    bytes. ``effort`` is left out when None. ``cache_system`` marks the system prompt as a
+    prompt-cache prefix, for many requests that share it (a benchmark batch).
+    """
+    content: list[dict[str, Any]] = []
+    for img in images or []:
+        content.append(img if isinstance(img, dict) else image_block(img))
+    content.append({"type": "text", "text": user})
+
+    output_config: dict[str, Any] = {"format": json_format(schema)}
+    if effort:
+        output_config["effort"] = effort
+    return {
+        "model": model,
+        "max_tokens": max_tokens,
+        "system": (
+            [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+            if cache_system
+            else system
+        ),
+        "messages": [{"role": "user", "content": content}],
+        "output_config": output_config,
+    }
+
+
+def send(request: dict[str, Any], *, client: Any, settings: Settings) -> Any:
+    """Send one request; on models that support it, with the server-side refusal fallback."""
+    if settings.refusal_fallback and request["model"] in FALLBACK_MODELS:
+        return client.beta.messages.create(**request, betas=[FALLBACK_BETA], fallbacks="default")
+    return client.messages.create(**request)
+
+
+def parse_output(response: Any, schema: type[T], *, model: str, max_tokens: int) -> T:
+    """The pass's output from a response, or :class:`PassError` if the model declined or ran
+    out of output tokens. Works on a batch result's ``message`` too."""
+    stop_reason = getattr(response, "stop_reason", None)
+    if stop_reason == "refusal":
+        category = getattr(getattr(response, "stop_details", None), "category", None)
+        raise PassError(f"{model} declined the request (refusal category: {category}).")
+    if stop_reason == "max_tokens":
+        raise PassError(
+            f"{model} hit max_tokens={max_tokens} before finishing; raise MAX_TOKENS in .env."
+        )
+    return schema.model_validate_json(_extract_json(_text_of(response)))
+
+
+def run_request(
+    request: dict[str, Any],
+    schema: type[T],
+    *,
+    client: Any | None = None,
+    settings: Settings | None = None,
+) -> T:
+    """Send a request built by :func:`build_request` and return the parsed schema instance."""
+    settings = settings or get_settings()
+    client = client or make_client(settings)
+    response = send(request, client=client, settings=settings)
+    return parse_output(response, schema, model=request["model"], max_tokens=request["max_tokens"])
+
+
 def run_pass(
     *,
     model: str,
@@ -110,6 +183,7 @@ def run_pass(
     client: Any | None = None,
     settings: Settings | None = None,
     max_tokens: int | None = None,
+    effort: str | None = None,
 ) -> T:
     """Run one pass and return the parsed schema instance.
 
@@ -118,34 +192,13 @@ def run_pass(
     hits ``max_tokens``.
     """
     settings = settings or get_settings()
-    client = client or make_client(settings)
-    max_tokens = max_tokens or settings.max_tokens
-
-    content: list[dict[str, Any]] = []
-    for img in images or []:
-        content.append(img if isinstance(img, dict) else image_block(img))
-    content.append({"type": "text", "text": user})
-
-    request: dict[str, Any] = {
-        "model": model,
-        "max_tokens": max_tokens,
-        "system": system,
-        "messages": [{"role": "user", "content": content}],
-        "output_config": {"format": json_format(schema)},
-    }
-    if settings.refusal_fallback and model in FALLBACK_MODELS:
-        response = client.beta.messages.create(
-            **request, betas=[FALLBACK_BETA], fallbacks="default"
-        )
-    else:
-        response = client.messages.create(**request)
-
-    stop_reason = getattr(response, "stop_reason", None)
-    if stop_reason == "refusal":
-        category = getattr(getattr(response, "stop_details", None), "category", None)
-        raise PassError(f"{model} declined the request (refusal category: {category}).")
-    if stop_reason == "max_tokens":
-        raise PassError(
-            f"{model} hit max_tokens={max_tokens} before finishing; raise MAX_TOKENS in .env."
-        )
-    return schema.model_validate_json(_extract_json(_text_of(response)))
+    request = build_request(
+        model=model,
+        system=system,
+        user=user,
+        schema=schema,
+        max_tokens=max_tokens or settings.max_tokens,
+        images=images,
+        effort=effort,
+    )
+    return run_request(request, schema, client=client, settings=settings)

@@ -55,8 +55,8 @@ from nutripal.benchmark.scoring import (
     score_dish,
     summarize,
 )
-from nutripal.config import get_settings
-from nutripal.model import make_client, prompts, run_pass1
+from nutripal.config import Settings, get_settings
+from nutripal.model import make_client, pass1_request, run_pass1
 from nutripal.nutrition import build_meal_report, default_db_and_cache
 from nutripal.schemas import Pass1Output
 
@@ -77,24 +77,24 @@ def cameras(value: str) -> tuple[str, ...]:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-def pass1_fingerprint(model: str, side: tuple[str, ...] = ()) -> str:
-    """Changes whenever Pass 1's model, prompts, schema or photos change, so stale results
-    aren't reused. Overhead-only runs keep the fingerprint they had before side photos."""
-    parts: list[Any] = [
-        model,
-        prompts.PASS1_SYSTEM,
-        prompts.PASS1_USER,
-        Pass1Output.model_json_schema(),
-    ]
+def pass1_fingerprint(settings: Settings, side: tuple[str, ...] = ()) -> str:
+    """Changes whenever anything Pass 1 is sent changes, so stale results aren't reused.
+
+    Hashes the request Pass 1 would send (model, effort, prompts, output schema, photo labels),
+    with empty photos in place of the real ones, plus how the side stills are made. Only
+    ``max_tokens`` is left out: raising the cap doesn't change a finished answer.
+    """
+    blank = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": ""}}
+    request = pass1_request([blank] * (1 + len(side)), settings=settings)
+    request.pop("max_tokens")
+    parts: dict[str, Any] = {"request": request}
     if side:
-        parts.append(
-            {
-                "side": list(side),
-                "frame": 0,
-                "width": n5k.SIDE_STILL_WIDTH,
-                "jpeg_quality": n5k.JPEG_QUALITY,
-            }
-        )
+        parts["side"] = {
+            "cameras": list(side),
+            "frame": 0,
+            "width": n5k.SIDE_STILL_WIDTH,
+            "jpeg_quality": n5k.JPEG_QUALITY,
+        }
     blob = json.dumps(parts, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:12]
 
@@ -152,7 +152,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         photos += f" (only plates with side {', '.join(needs)} stills)"
     est_per_dish = EST_USD_PER_DISH + EST_USD_PER_SIDE_PHOTO * len(args.side)
     model = settings.model_for("pass1")
-    pass1_dir = OUT_ROOT / "pass1" / pass1_fingerprint(model, args.side)
+    pass1_dir = OUT_ROOT / "pass1" / pass1_fingerprint(settings, args.side)
     to_run = [d for d in picked if not (pass1_dir / f"{d}.json").exists()]
     print(f"{len(picked)} plates ({args.split} split, seed {args.seed}), photos: {photos}; "
           f"Pass 1 on {model}: {len(picked) - len(to_run)} saved results reused, "
